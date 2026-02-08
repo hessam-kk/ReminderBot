@@ -1,10 +1,10 @@
 // Daily "today's reminders" digest.
 //
-// Sent once per user, one minute after their local day starts, listing every
-// reminder due that day as an inline button (tapping one opens the reminder's
-// management view). Each user has their own timezone, so the window is derived
-// per user; `users.digest_sent_at` stores the local midnight of the last digest
-// so the per-minute cron can't send it twice (and can still catch up after a
+// Sent once per user, at 00:05 local time, listing every reminder due that day
+// as an inline button (tapping one opens the reminder's management view). Each
+// user has their own timezone, so the window is derived per user;
+// `users.digest_sent_at` stores the local midnight of the last digest so the
+// every-5-minutes cron can't send it twice (and can still catch up after a
 // delayed invocation).
 
 import type { Env } from "./types";
@@ -13,7 +13,9 @@ import { escapeHtml, sendMessage } from "./telegram";
 import { truncate, type InlineKeyboardMarkup } from "./keyboards";
 import { formatDayLabel, localMidnightEpoch, localTimeAt, nextOccurrence, pad2 } from "./time";
 
-const DIGEST_DELAY_SECONDS = 60; // "00:01", one minute after the local day starts
+// 00:04:30 rather than 00:05:00 so the every-5-minutes tick that lands on
+// 00:05 still qualifies even if it fires a second early.
+const DIGEST_DELAY_SECONDS = 4 * 60 + 30;
 const MAX_ITEMS = 20; // stay well under Telegram's message/button limits
 
 export async function sendDailyDigests(env: Env, now: number): Promise<void> {
@@ -23,7 +25,7 @@ export async function sendDailyDigests(env: Env, now: number): Promise<void> {
     try {
       const dayStart = localMidnightEpoch(user.timezone, now);
       if (user.digest_sent_at >= dayStart) continue; // already sent today
-      if (now < dayStart + DIGEST_DELAY_SECONDS) continue; // wait for 00:01
+      if (now < dayStart + DIGEST_DELAY_SECONDS) continue; // wait for 00:05
 
       const dayEnd = nextOccurrence(user.timezone, 0, 0, dayStart); // next local midnight
       const today = user.reminders.filter(r => r.next_due < dayEnd);
