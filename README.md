@@ -24,6 +24,7 @@ you on schedule — with inline buttons for everything.
 - 🧹 **Clean add flow** — each interval/start/time message is deleted from the chat once you tap a button, so the conversation doesn't pile up
 - 🎛 **Rich `/start` menu** — a two-column button grid: ➕ Add · 📋 My reminders · 📊 Stats · 🌍 Timezone · 🔑 Web login code · 🌐 Open web app · ❓ Help (with a URL button that opens the web app in Telegram)
 - 🔔 **Interactive notifications**: ✅ Done · ⏰ +1h · ⏰ +1d · 🗑 Delete
+- ☀️ **Daily digest** — one minute after your local day starts, the bot sends every reminder due that day as inline buttons (tap one to open it)
 - 📋 **`/list` management with pagination**: tap an item to see details, then Pause/Resume, edit interval, or Delete (with confirmation)
 - 🔥 **Streaks** — every ✅ Done counts; best streak is tracked forever
 - ⏸ **Pause/Resume** — keep the item, silence it for a while
@@ -41,7 +42,7 @@ you on schedule — with inline buttons for everything.
 Feature-for-feature, the bot and web are kept in sync (see the module note
 below); anything you can do in one, you can do in the other.
 
-The cron sweep runs **every 5 minutes**; reminders fire at the item's chosen
+The cron sweep runs **every minute**; reminders fire at the item's chosen
 local time (e.g. 09:00 Tehran) on its interval. Unlinked web accounts follow
 the same schedule and show as “due” on the page; linking them to Telegram
 also wires up push notifications.
@@ -51,7 +52,8 @@ also wires up push notifications.
 ```
 src/index.ts     — worker entry: webhook (secret-token check) + cron scheduler + /api routing
 src/bot.ts       — command dispatch, add flow state machine, all button flows, /link
-src/cron.ts      — due-reminder sweep
+src/cron.ts      — cron entry: daily digest + due-reminder sweep
+src/digest.ts    — “today's reminders” digest (00:01 local, inline buttons)
 src/db.ts        — D1 queries (users, states, reminders, history, stats, web users/sessions, links)
 src/keyboards.ts — every inline keyboard
 src/time.ts      — timezone-aware scheduling math (DST-safe)
@@ -98,7 +100,7 @@ npx wrangler secret put TELEGRAM_WEBHOOK_SECRET   # any long random string
 npm run deploy
 ```
 
-The cron trigger (`*/5 * * * *`) is configured in `wrangler.toml` and deploys
+The cron trigger (`* * * * *`) is configured in `wrangler.toml` and deploys
 with the worker — no extra steps.
 
 ### 5. Point Telegram at the webhook
@@ -133,7 +135,7 @@ To test the reminder sweep locally:
 
 ```bash
 npx wrangler dev --test-scheduled
-curl -X POST http://localhost:8787/__scheduled?cron=*/5+*+*+*+*
+curl -X POST "http://localhost:8787/__scheduled?cron=*+*+*+*+*"
 ```
 
 ## Commands
