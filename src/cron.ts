@@ -1,14 +1,23 @@
-// Cron sweep: deliver due reminders, then schedule the next occurrence.
-// Invoked by the worker's scheduled handler every 5 minutes.
+// Cron sweep: deliver the daily digest and due reminders, then schedule the
+// next occurrence. Invoked by the worker's scheduled handler every minute.
 
 import type { Env } from "./types";
 import { advanceNextDue, deactivate, getDueReminders, getUser } from "./db";
 import { escapeHtml, sendMessage } from "./telegram";
 import { occurrenceAfterDays } from "./time";
 import { dueKeyboard, intervalLabel } from "./keyboards";
+import { sendDailyDigests } from "./digest";
 
 export async function runCron(env: Env): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
+
+  // A digest failure (e.g. a missing column) must never block due reminders.
+  try {
+    await sendDailyDigests(env, now);
+  } catch (e) {
+    console.error("cron: daily digest sweep failed:", e);
+  }
+
   const due = await getDueReminders(env.DB, now);
   if (due.length === 0) return;
 
