@@ -7,6 +7,7 @@ export interface UserRow {
   id: number;
   chat_id: number;
   timezone: string;
+  digest_sent_at: number;
   created_at: number;
 }
 
@@ -216,7 +217,7 @@ export async function getOrCreateUser(db: D1Database, userId: number, chatId?: n
     .prepare("INSERT INTO users (id, chat_id, timezone, created_at) VALUES (?, ?, ?, ?)")
     .bind(userId, chat, DEFAULT_TZ, created)
     .run();
-  return { id: userId, chat_id: chat, timezone: DEFAULT_TZ, created_at: created };
+  return { id: userId, chat_id: chat, timezone: DEFAULT_TZ, digest_sent_at: 0, created_at: created };
 }
 
 export async function getUser(db: D1Database, userId: number): Promise<UserRow | null> {
@@ -225,6 +226,77 @@ export async function getUser(db: D1Database, userId: number): Promise<UserRow |
 
 export async function setTimezone(db: D1Database, userId: number, tz: string): Promise<void> {
   await db.prepare("UPDATE users SET timezone = ? WHERE id = ?").bind(tz, userId).run();
+}
+
+// ── daily digest ─────────────────────────────────────────────────────────────
+
+export interface DigestReminder {
+  id: number;
+  title: string;
+  next_due: number;
+}
+
+export interface DigestUser {
+  id: number;
+  chat_id: number;
+  timezone: string;
+  digest_sent_at: number;
+  reminders: DigestReminder[];
+}
+
+/**
+ * Every user with at least one active reminder, grouped with those reminders.
+ * The "today" window is computed per user in JS because each user has their
+ * own timezone.
+ */
+export async function getDigestUsers(db: D1Database): Promise<DigestUser[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT u.id, u.chat_id, u.timezone, u.digest_sent_at,
+              r.id AS reminder_id, r.title, r.next_due
+       FROM users u
+       JOIN reminders r ON r.user_id = u.id AND r.active = 1
+       ORDER BY u.id, r.next_due`
+    )
+    .all<{
+      id: number;
+      chat_id: number;
+      timezone: string;
+      digest_sent_at: number;
+      reminder_id: number;
+      title: string;
+      next_due: number;
+    }>();
+
+  const byUser = new Map<number, DigestUser>();
+  for (const row of results) {
+    let user = byUser.get(row.id);
+    if (!user) {
+      user = {
+        id: row.id,
+        chat_id: row.chat_id,
+        timezone: row.timezone,
+        digest_sent_at: row.digest_sent_at,
+        reminders: [],
+      };
+      byUser.set(row.id, user);
+    }
+    user.reminders.push({ id: row.reminder_id, title: row.title, next_due: row.next_due });
+  }
+  return [...byUser.values()];
+}
+
+/**
+ * Atomically claim the digest for a local day. Returns false when another
+ * invocation already sent (or claimed) it, so overlapping cron runs can't
+ * double-send.
+ */
+export async function claimDigest(db: D1Database, userId: number, dayStart: number): Promise<boolean> {
+  const res = await db
+    .prepare("UPDATE users SET digest_sent_at = ? WHERE id = ? AND digest_sent_at < ?")
+    .bind(dayStart, userId, dayStart)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
 }
 
 // ── conversation states ──────────────────────────────────────────────────────
