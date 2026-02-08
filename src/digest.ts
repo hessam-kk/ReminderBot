@@ -1,0 +1,69 @@
+// Daily "today's reminders" digest.
+//
+// Sent once per user, one minute after their local day starts, listing every
+// reminder due that day as an inline button (tapping one opens the reminder's
+// management view). Each user has their own timezone, so the window is derived
+// per user; `users.digest_sent_at` stores the local midnight of the last digest
+// so the per-minute cron can't send it twice (and can still catch up after a
+// delayed invocation).
+
+import type { Env } from "./types";
+import { claimDigest, getDigestUsers, type DigestReminder } from "./db";
+import { escapeHtml, sendMessage } from "./telegram";
+import { truncate, type InlineKeyboardMarkup } from "./keyboards";
+import { formatDayLabel, localMidnightEpoch, localTimeAt, nextOccurrence, pad2 } from "./time";
+
+const DIGEST_DELAY_SECONDS = 60; // "00:01", one minute after the local day starts
+const MAX_ITEMS = 20; // stay well under Telegram's message/button limits
+
+export async function sendDailyDigests(env: Env, now: number): Promise<void> {
+  const users = await getDigestUsers(env.DB);
+
+  for (const user of users) {
+    try {
+      const dayStart = localMidnightEpoch(user.timezone, now);
+      if (user.digest_sent_at >= dayStart) continue; // already sent today
+      if (now < dayStart + DIGEST_DELAY_SECONDS) continue; // wait for 00:01
+
+      const dayEnd = nextOccurrence(user.timezone, 0, 0, dayStart); // next local midnight
+      const today = user.reminders.filter(r => r.next_due < dayEnd);
+
+      // Claim first: a failed send must not be retried every minute all day,
+      // and a concurrent cron run must not send the same digest twice.
+      if (!(await claimDigest(env.DB, user.id, dayStart))) continue;
+      if (today.length === 0) continue;
+
+      await sendMessage(env.TELEGRAM_BOT_TOKEN, user.chat_id, digestText(user.timezone, now, today), {
+        reply_markup: digestKeyboard(user.timezone, now, today),
+      });
+    } catch (e) {
+      console.error(`digest: failed for user ${user.id}:`, e);
+    }
+  }
+}
+
+function timeLabel(tz: string, now: number, r: DigestReminder): string {
+  if (r.next_due <= now) return "🔴 due now";
+  const lt = localTimeAt(tz, r.next_due);
+  return `${pad2(lt.hour)}:${pad2(lt.minute)}`;
+}
+
+function digestText(tz: string, now: number, reminders: DigestReminder[]): string {
+  const shown = reminders.slice(0, MAX_ITEMS);
+  const lines = shown.map(r => `• ${timeLabel(tz, now, r)} — ${escapeHtml(r.title)}`);
+  const more = reminders.length > shown.length ? `\n…and ${reminders.length - shown.length} more` : "";
+  return (
+    `☀️ <b>Today's reminders</b>\n` +
+    `<i>${escapeHtml(formatDayLabel(tz, now))}</i>\n\n` +
+    `${lines.join("\n")}${more}\n\n` +
+    `Tap a reminder below to open it.`
+  );
+}
+
+function digestKeyboard(tz: string, now: number, reminders: DigestReminder[]): InlineKeyboardMarkup {
+  const rows = reminders.slice(0, MAX_ITEMS).map(r => [
+    { text: truncate(`${timeLabel(tz, now, r)} · ${r.title}`, 60), callback_data: `item|${r.id}|0` },
+  ]);
+  rows.push([{ text: "📋 All reminders", callback_data: "list|0" }]);
+  return { inline_keyboard: rows };
+}
