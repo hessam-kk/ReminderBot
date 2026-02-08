@@ -177,6 +177,11 @@ export function formatNextDue(tz: string, epochSec: number, nowSec: number): str
   const dayDiff = Math.round((localMidnightEpoch(tz, epochSec) - localMidnightEpoch(tz, nowSec)) / 86400);
   if (dayDiff <= 0) return `today ${hm}`;
   if (dayDiff === 1) return `tomorrow ${hm}`;
+  return `${formatDayLabel(tz, epochSec)} ${hm}`;
+}
+
+/** Short calendar-day label, e.g. "Thu, Nov 5", in the user's timezone. */
+export function formatDayLabel(tz: string, epochSec: number): string {
   let wf = weekdayCache.get(tz);
   if (!wf) {
     wf = new Intl.DateTimeFormat("en-US", {
@@ -187,5 +192,5 @@ export function formatNextDue(tz: string, epochSec: number, nowSec: number): str
     });
     weekdayCache.set(tz, wf);
   }
-  return `${wf.format(new Date(epochSec * 1000))} ${hm}`;
+  return wf.format(new Date(epochSec * 1000));
 }
