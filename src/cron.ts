@@ -1,5 +1,5 @@
 // Cron sweep: deliver the daily digest and due reminders, then schedule the
-// next occurrence. Invoked by the worker's scheduled handler every minute.
+// next occurrence. Invoked by the worker's scheduled handler every 5 minutes.
 
 import type { Env } from "./types";
 import { advanceNextDue, deactivate, getDueReminders, getUser } from "./db";
