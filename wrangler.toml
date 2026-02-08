@@ -16,6 +16,8 @@ database_name = "reminder-bot-db"
 database_id = "626f61dd-adc7-49ad-b054-a5a379c16246"
 migrations_dir = "migrations"
 
-# ── Cron: run the "due reminders" sweep every 5 minutes ─────────────────────
+# ── Cron: run the daily digest + due-reminder sweep every minute ─────────────
+# Every minute (rather than every 5) so the 00:01 local-time digest and the
+# reminder fire times are punctual.
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
