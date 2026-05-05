@@ -3,7 +3,9 @@
 import type { Env, Update } from "./types";
 import * as tg from "./telegram";
 import * as db from "./db";
-import { DEFAULT_TZ, formatNextDue, isValidTimezone, nextFromStart, nextOccurrence, pad2 } from "./time";
+import { DEFAULT_TZ, formatNextDue, isValidTimezone, nextCycleOccurrence, nextFromStart, pad2 } from "./time";
+import { generateCode, isValidCode, normalizeCode } from "./codes";
+import { STATE_TTL_SECONDS, WEB_APP_URL, WEB_CODE_COOLDOWN_SECONDS } from "./config";
 import {
   confirmDeleteKeyboard,
   editIntervalKeyboard,
@@ -22,6 +24,12 @@ const PAGE_SIZE = 6;
 
 export async function handleUpdate(update: Update, env: Env): Promise<void> {
   try {
+    // Telegram may deliver the same update twice. Claiming the id keeps a
+    // redelivery from counting a completion (or a streak) a second time.
+    if (typeof update?.update_id === "number") {
+      const claimed = await db.claimUpdate(env.DB, update.update_id, Math.floor(Date.now() / 1000));
+      if (!claimed) return;
+    }
     if (update.message) await handleMessage(update.message, env);
     else if (update.callback_query) await handleCallback(update.callback_query, env);
   } catch (e) {
@@ -33,8 +41,11 @@ export async function handleUpdate(update: Update, env: Env): Promise<void> {
 
 async function handleMessage(msg: any, env: Env): Promise<void> {
   const chatId: number | undefined = msg.chat?.id ?? msg.from?.id;
-  const userId: number = msg.from?.id ?? chatId!;
-  if (!chatId) return;
+  const userId: number | undefined = msg.from?.id;
+  // Channel posts and anonymous admins have no `from` user; acting on the
+  // chat id instead would create a bogus account and point notifications at
+  // the channel.
+  if (!chatId || !userId) return;
   const text: string = (msg.text ?? "").trim();
   await db.getOrCreateUser(env.DB, userId, chatId);
 
@@ -72,7 +83,12 @@ async function handleMessage(msg: any, env: Env): Promise<void> {
     }
   }
 
-  const st = await db.getState(env.DB, userId);
+  let st = await db.getState(env.DB, userId);
+  if (st && Math.floor(Date.now() / 1000) - st.updated_at > STATE_TTL_SECONDS) {
+    // An abandoned flow must stop intercepting messages.
+    await db.clearState(env.DB, userId);
+    st = null;
+  }
   if (!st) {
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -86,7 +102,15 @@ async function handleMessage(msg: any, env: Env): Promise<void> {
 
   if (st.state === "title") {
     const title = text.slice(0, 200);
-    if (!title) return;
+    if (!title) {
+      await tg.sendMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        "Please send a name for the reminder — e.g. <i>Vitamin D pills</i>.",
+        {}
+      );
+      return;
+    }
     await db.setState(env.DB, userId, "interval", { title });
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -292,13 +316,18 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
       const id = parseInt(b, 10);
       const page = parseInt(c ?? "0", 10) || 0;
       if (a === "y") {
+        // Same ownership check as every other action — this one deletes.
         const r = await db.getReminder(env.DB, id);
+        if (!r || r.user_id !== userId) {
+          await editOrSend(env.TELEGRAM_BOT_TOKEN, chatId, messageId, "Reminder not found. 🤷", {});
+          break;
+        }
         await db.deleteReminder(env.DB, id);
         await editOrSend(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
           messageId,
-          `🗑 Deleted <b>${tg.escapeHtml(r?.title ?? "reminder")}</b>.`,
+          `🗑 Deleted <b>${tg.escapeHtml(r.title)}</b>.`,
           {}
         );
       } else {
@@ -384,13 +413,13 @@ async function handleLink(
   telegramUsername: string | null,
   env: Env
 ): Promise<void> {
-  const code = text.replace(/^\/link\s*/i, "").trim().toUpperCase();
-  if (!/^[A-F0-9]{8}$/.test(code)) {
+  const code = normalizeCode(text.replace(/^\/link\s*/i, ""));
+  if (!isValidCode(code)) {
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       "🔗 <b>Connect your web account</b>\n\n" +
-        `1. Open <code>reminder-bot.hessam2.workers.dev</code> in your browser\n` +
+        `1. Open <code>${WEB_APP_URL}</code> in your browser\n` +
         `2. Log in and tap the <b>“🔗 Link Telegram”</b> banner button\n` +
         `3. Send the code it shows here:\n` +
         `<code>/link CODE</code>\n\n` +
@@ -401,8 +430,8 @@ async function handleLink(
   }
 
   const codeHash = await db.sha256Hex(code);
-  const lc = await db.getLinkCode(env.DB, codeHash);
   const now = Math.floor(Date.now() / 1000);
+  const lc = await db.getLinkCode(env.DB, codeHash);
   if (!lc || lc.expires_at <= now) {
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -424,14 +453,26 @@ async function handleLink(
     return;
   }
 
+  // Consume the code *before* acting on it. A code may link exactly one
+  // Telegram account: without this, two people redeeming it at the same
+  // moment would both be told they had connected, and the last write would
+  // silently win.
+  if (!(await db.deleteLinkCode(env.DB, codeHash))) {
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "That code has already been used. Generate a fresh one on the web app.",
+      {}
+    );
+    return;
+  }
+
   const webUser = await db.getWebUserById(env.DB, lc.web_user_id);
   if (!webUser) {
-    await db.deleteLinkCode(env.DB, codeHash);
     await tg.sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, "Something went wrong. Please try again.", {});
     return;
   }
   if (webUser.telegram_user_id) {
-    await db.deleteLinkCode(env.DB, codeHash);
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
@@ -440,14 +481,36 @@ async function handleLink(
     );
     return;
   }
+  // This Telegram account must not already be connected to a *different* web
+  // account. The unique index would reject the link, and a rejected link
+  // after the reminders had been moved would leave the account half-linked.
+  const otherLink = await db.getWebUserByTelegram(env.DB, userId);
+  if (otherLink && otherLink.id !== webUser.id) {
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "This Telegram account is already connected to a different web account. Disconnect that one first, then try again.",
+      {}
+    );
+    return;
+  }
 
   // The Telegram user becomes the canonical account: create/refresh its row,
-  // adopt the web user's timezone, then move the web reminders over.
-  await db.getOrCreateUser(env.DB, userId, chatId);
-  await db.setTimezone(env.DB, userId, webUser.timezone);
-  const moved = await db.migrateWebReminders(env.DB, webUser.id, userId);
-  await db.linkWebUserToTelegram(env.DB, webUser.id, userId, telegramUsername);
-  await db.deleteLinkCode(env.DB, codeHash);
+  // adopt the web user's timezone (only when the Telegram side never chose
+  // one explicitly, so linking can't undo a deliberate choice), then move the
+  // web reminders over. The link and the migration happen in one
+  // transaction, so the account is never left half-linked.
+  const tuser = await db.getOrCreateUser(env.DB, userId, chatId);
+  const adoptTimezone = !tuser.tz_explicit
+    ? { tz: webUser.timezone, explicit: webUser.tz_explicit === 1 }
+    : null;
+  const moved = await db.linkWebUserAndMigrate(
+    env.DB,
+    webUser.id,
+    userId,
+    telegramUsername,
+    adoptTimezone
+  );
 
   await tg.sendMessage(
     env.TELEGRAM_BOT_TOKEN,
@@ -461,23 +524,32 @@ async function handleLink(
 
 // ── bot-first web login ──────────────────────────────────────────────────────
 
-function toHex(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += b.toString(16).padStart(2, "0");
-  return s;
-}
-
 async function handleWebLogin(
   chatId: number,
   userId: number,
   telegramUsername: string | null,
   env: Env
 ): Promise<void> {
-  const code = toHex(crypto.getRandomValues(new Uint8Array(4))).toUpperCase(); // 8 hex chars
-  const codeHash = await db.sha256Hex(code);
   const now = Math.floor(Date.now() / 1000);
+  const user = await db.getOrCreateUser(env.DB, userId, chatId);
+  // Don't let a user mint codes as fast as the bot can answer.
+  const sinceLast = now - (user.web_code_at ?? 0);
+  if (sinceLast < WEB_CODE_COOLDOWN_SECONDS) {
+    const wait = WEB_CODE_COOLDOWN_SECONDS - sinceLast;
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⏳ Please wait <b>${wait}s</b> before asking for another code.`,
+      {}
+    );
+    return;
+  }
+
+  const code = generateCode();
+  const codeHash = await db.sha256Hex(code);
   await db.deleteExpiredLinkCodes(env.DB, now);
   await db.createLinkCode(env.DB, codeHash, null, userId, telegramUsername, now, now + 10 * 60);
+  await db.setWebCodeAt(env.DB, userId, now);
   await tg.sendMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
@@ -564,7 +636,7 @@ async function showList(
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const total = await db.countReminders(env.DB, userId);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const p = Math.min(page, totalPages - 1);
+  const p = Math.max(0, Math.min(page, totalPages - 1));
   const items = await db.listReminders(env.DB, userId, PAGE_SIZE, p * PAGE_SIZE);
   const now = Math.floor(Date.now() / 1000);
 
@@ -641,7 +713,9 @@ async function applyEditInterval(
   if (!r || r.user_id !== userId) return;
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const now = Math.floor(Date.now() / 1000);
-  const nextDue = nextOccurrence(user.timezone, r.hour, r.minute, now);
+  // Keep the cycle anchored on the reminder's own due date so changing the
+  // interval doesn't shift it onto a different day.
+  const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, r.next_due, days, now);
   await db.updateInterval(env.DB, id, days, nextDue);
   await db.clearState(env.DB, userId);
   const text =
@@ -662,6 +736,18 @@ async function markDone(
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const now = Math.floor(Date.now() / 1000);
   const updated = await db.markDone(env.DB, id, now, user.timezone);
+  if (updated.duplicate) {
+    // The same reminder is reachable from the digest and from the due
+    // notification; a second tap must not count twice.
+    await editOrSend(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      `✅ <b>${tg.escapeHtml(r.title)}</b> was already marked done.`,
+      {}
+    );
+    return "✅ Already done";
+  }
   const text =
     `🎉 <b>${tg.escapeHtml(r.title)}</b> done!\n` +
     `🔥 Streak: ${updated.streak}${updated.streak >= updated.best_streak ? " — new best!" : ` (best ${updated.best_streak})`}\n` +
@@ -791,6 +877,6 @@ function helpText(): string {
     `/web — get a code to log into the web app\n` +
     `/cancel — cancel the current action\n\n` +
     `When a reminder is due you'll get buttons: ✅ Done, ⏰ +1h, ⏰ +1d, 🗑 Delete.\n\n` +
-    `🌐 <b>Web app</b>: reminder-bot.hessam2.workers.dev — manage reminders in your browser, log in with a code from /web.`
+    `🌐 <b>Web app</b>: ${WEB_APP_URL} — manage reminders in your browser, log in with a code from /web.`
   );
 }
