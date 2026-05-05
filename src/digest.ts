@@ -11,29 +11,38 @@ import type { Env } from "./types";
 import { claimDigest, getDigestUsers, type DigestReminder } from "./db";
 import { escapeHtml, sendMessage } from "./telegram";
 import { truncate, type InlineKeyboardMarkup } from "./keyboards";
-import { formatDayLabel, localMidnightEpoch, localTimeAt, nextOccurrence, pad2 } from "./time";
+import { formatDayLabel, localMidnightEpoch, localTimeAt, nextOccurrence, pad2, sameLocalDay } from "./time";
+import { pool } from "./util";
 
 // 00:04:30 rather than 00:05:00 so the every-5-minutes tick that lands on
 // 00:05 still qualifies even if it fires a second early.
 const DIGEST_DELAY_SECONDS = 4 * 60 + 30;
 const MAX_ITEMS = 20; // stay well under Telegram's message/button limits
+const CONCURRENCY = 5;
 
 export async function sendDailyDigests(env: Env, now: number): Promise<void> {
   const users = await getDigestUsers(env.DB);
 
-  for (const user of users) {
+  await pool(users, CONCURRENCY, async user => {
     try {
+      // One digest per local calendar day. The comparison is made against the
+      // instant of the previous send, so changing timezone can't slip a
+      // second digest through for the same day.
+      if (user.digest_sent_at > 0 && sameLocalDay(user.timezone, user.digest_sent_at, now)) {
+        return; // already sent today
+      }
       const dayStart = localMidnightEpoch(user.timezone, now);
-      if (user.digest_sent_at >= dayStart) continue; // already sent today
-      if (now < dayStart + DIGEST_DELAY_SECONDS) continue; // wait for 00:05
+      if (now < dayStart + DIGEST_DELAY_SECONDS) return; // wait for 00:05
 
       const dayEnd = nextOccurrence(user.timezone, 0, 0, dayStart); // next local midnight
       const today = user.reminders.filter(r => r.next_due < dayEnd);
 
       // Claim first: a failed send must not be retried every minute all day,
-      // and a concurrent cron run must not send the same digest twice.
-      if (!(await claimDigest(env.DB, user.id, dayStart))) continue;
-      if (today.length === 0) continue;
+      // and a concurrent cron run must not send the same digest twice. The
+      // claim is a compare-and-set on the value we read, so exactly one of
+      // two overlapping runs wins.
+      if (!(await claimDigest(env.DB, user.id, user.digest_sent_at, now))) return;
+      if (today.length === 0) return;
 
       await sendMessage(env.TELEGRAM_BOT_TOKEN, user.chat_id, digestText(user.timezone, now, today), {
         reply_markup: digestKeyboard(user.timezone, now, today),
@@ -41,7 +50,7 @@ export async function sendDailyDigests(env: Env, now: number): Promise<void> {
     } catch (e) {
       console.error(`digest: failed for user ${user.id}:`, e);
     }
-  }
+  });
 }
 
 function timeLabel(tz: string, now: number, r: DigestReminder): string {
