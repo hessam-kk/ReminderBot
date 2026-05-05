@@ -1,6 +1,7 @@
 // All inline keyboards. Callback data is pipe-separated: action|arg|arg
 
 import { TZ_PRESETS } from "./time";
+import { WEB_APP_URL } from "./config";
 
 export interface InlineKeyboardButton {
   text: string;
@@ -191,7 +192,7 @@ export function mainMenuKeyboard(): InlineKeyboardMarkup {
       ],
       [
         { text: "🔑 Web login code", callback_data: "web" },
-        { text: "🌐 Open web app", url: "https://reminder-bot.hessam2.workers.dev" },
+        { text: "🌐 Open web app", url: WEB_APP_URL },
       ],
       [{ text: "❓ Help", callback_data: "help" }],
     ],
