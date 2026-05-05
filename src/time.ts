@@ -158,6 +158,41 @@ export function nextFromStart(
   return nextOccurrence(tz, hour, minute, now); // unreachable safety net
 }
 
+/**
+ * The next point of the recurring cycle that `dueEpoch` belongs to,
+ * guaranteed to be in the future.
+ *
+ * The cycle is anchored on the reminder's *scheduled* due date rather than on
+ * "now". Anchoring on "now" made a late delivery (cron outage, redeploy) or a
+ * late "Done" tap re-anchor the cycle on the wrong day, permanently shifting
+ * every subsequent occurrence — and it silently discarded the phase that the
+ * backdated start had established.
+ */
+export function nextCycleOccurrence(
+  tz: string,
+  hour: number,
+  minute: number,
+  dueEpoch: number,
+  intervalDays: number,
+  now: number
+): number {
+  const step = Math.max(1, Math.floor(intervalDays));
+  let candidate = occurrenceAfterDays(tz, hour, minute, dueEpoch, step);
+  // If several cycles were missed (cron was down for days), keep stepping
+  // forward by whole intervals until we land on a future slot.
+  for (let i = 0; candidate <= now && i < 1000; i++) {
+    candidate = occurrenceAfterDays(tz, hour, minute, candidate, step);
+  }
+  return candidate;
+}
+
+/** True when both instants fall on the same calendar day in `tz`. */
+export function sameLocalDay(tz: string, a: number, b: number): boolean {
+  const la = localTimeAt(tz, a);
+  const lb = localTimeAt(tz, b);
+  return la.year === lb.year && la.month === lb.month && la.day === lb.day;
+}
+
 export function isValidTimezone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
