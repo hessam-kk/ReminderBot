@@ -3,8 +3,9 @@
 
 import type { Env } from "./types";
 import * as db from "./db";
-import { DEFAULT_TZ, formatNextDue, isValidTimezone, nextFromStart, nextOccurrence, TZ_PRESETS } from "./time";
+import { DEFAULT_TZ, formatNextDue, isValidTimezone, nextCycleOccurrence, nextFromStart, TZ_PRESETS } from "./time";
 import { INTERVALS, START_OPTIONS } from "./keyboards";
+import { generateCode, isValidCode, normalizeCode } from "./codes";
 
 const { WEB_ID_BASE } = db;
 const LINK_CODE_TTL = 10 * 60; // codes expire after 10 minutes
@@ -12,20 +13,45 @@ const SESSION_TTL = 30 * 86400; // 30 days
 const LOCK_THRESHOLD = 5; // failed logins before locking
 const LOCK_SECONDS = 15 * 60; // lock duration
 const PBKDF2_ITER = 100_000;
+const MAX_LIST_LIMIT = 200;
+const MAX_LIST_OFFSET = 10_000;
 
 const COOKIE = "rb_session";
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
+/**
+ * Headers returned with every API response. The API carries session-scoped
+ * data, so it is never cached, and it is never framed or sniffed.
+ */
+const SECURITY_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...SECURITY_HEADERS },
   });
 }
 
 function err(message: string, status: number): Response {
   return json({ error: message }, status);
+}
+
+/** 405 with an `Allow` header, for routes that only answer one verb. */
+function methodNotAllowed(allowed: string[]): Response {
+  return new Response(JSON.stringify({ error: "Method not allowed." }), {
+    status: 405,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      Allow: allowed.join(", "),
+      ...SECURITY_HEADERS,
+    },
+  });
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
@@ -55,6 +81,14 @@ function toHex(bytes: Uint8Array): string {
   return s;
 }
 
+/** Length-independent, value-constant string comparison. */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function hashPassword(password: string, salt: Uint8Array): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, [
     "deriveBits",
@@ -81,10 +115,22 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   try {
     const salt = fromB64(parts[2]);
     const hash = await hashPassword(password, salt);
-    return hash === parts[3];
+    return timingSafeEqual(hash, parts[3]);
   } catch {
     return false;
   }
+}
+
+/**
+ * A throw-away hash used when the username does not exist.
+ *
+ * Verifying a password only for real accounts made the response time depend
+ * on whether the account exists, which leaked registered usernames.
+ */
+let dummyHash: Promise<string> | null = null;
+function getDummyHash(): Promise<string> {
+  if (!dummyHash) dummyHash = makePasswordHash("dummy-password-for-constant-time-login");
+  return dummyHash;
 }
 
 function sessionCookie(token: string, secure: boolean, maxAge: number): string {
@@ -146,7 +192,46 @@ function int(v: unknown): number | null {
   return Number.isInteger(n) ? n : null;
 }
 
+/** Read a bounded integer query parameter. */
+function intParam(url: URL, name: string, fallback: number, min: number, max: number): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
 // ── auth endpoints ───────────────────────────────────────────────────────────
+
+/** Client IP as seen by Cloudflare; empty when the header is absent. */
+function clientIp(request: Request): string {
+  const cf = request.headers.get("CF-Connecting-IP");
+  if (cf) return cf;
+  const fwd = request.headers.get("X-Forwarded-For");
+  return fwd ? fwd.split(",")[0].trim() : "";
+}
+
+/**
+ * Fixed-window rate limit for the public auth endpoints.
+ *
+ * Cloudflare always sets `CF-Connecting-IP`, so in production the limit is
+ * per client. When the header is missing (local development, or a proxy that
+ * strips it) every caller shares one bucket — with a more generous ceiling,
+ * so a misconfigured deployment doesn't lock out its own users.
+ */
+async function allowRequest(
+  request: Request,
+  env: Env,
+  scope: string,
+  max: number,
+  windowSeconds: number
+): Promise<boolean> {
+  const ip = clientIp(request);
+  const key = ip ? `${scope}:ip:${ip}` : `${scope}:unknown`;
+  const limit = ip ? max : max * 3;
+  const now = Math.floor(Date.now() / 1000);
+  return db.hitRateLimit(env.DB, key, windowSeconds, limit, now);
+}
 
 async function register(request: Request, env: Env, secure: boolean): Promise<Response> {
   const body = await readJson(request);
@@ -157,6 +242,11 @@ async function register(request: Request, env: Env, secure: boolean): Promise<Re
   }
   if (password.length < 8) {
     return err("Password must be at least 8 characters.", 400);
+  }
+  // Registration attempts are rate limited so the endpoint can't be used to
+  // enumerate usernames in bulk.
+  if (!(await allowRequest(request, env, "register", 5, 3600))) {
+    return err("Too many sign-up attempts. Please try again later.", 429);
   }
   const existing = await db.getWebUserByUsername(env.DB, username);
   if (existing) return err("That username is already taken.", 409);
@@ -171,12 +261,29 @@ async function login(request: Request, env: Env, secure: boolean): Promise<Respo
   const username = String(body.username ?? "").trim().toLowerCase();
   const password = String(body.password ?? "");
   const now = Math.floor(Date.now() / 1000);
-  const user = await db.getWebUserByUsername(env.DB, username);
-  if (user && user.locked_until && user.locked_until > now) {
-    return err("Too many failed attempts. Try again in a few minutes.", 429);
+  if (!(await allowRequest(request, env, "login", 20, 600))) {
+    return err("Too many login attempts. Please try again later.", 429);
   }
-  if (!user || !(await verifyPassword(password, user.password_hash))) {
-    if (user) await db.recordLoginFailure(env.DB, user.id, now + LOCK_SECONDS);
+  const user = await db.getWebUserByUsername(env.DB, username);
+  if (user) {
+    // An expired lock must not carry its failure count into the next round,
+    // otherwise a single wrong password re-locks the account immediately.
+    if (user.locked_until !== null && user.locked_until <= now) {
+      await db.clearExpiredLock(env.DB, user.id, now);
+      user.failed_attempts = 0;
+      user.locked_until = null;
+    }
+    if (user.locked_until !== null && user.locked_until > now) {
+      return err("Too many failed attempts. Try again in a few minutes.", 429);
+    }
+  }
+
+  // Always run the KDF, even for unknown usernames, so the response time
+  // doesn't reveal whether the account exists.
+  const stored = user?.password_hash ?? (await getDummyHash());
+  const passwordOk = await verifyPassword(password, stored);
+  if (!user || !passwordOk) {
+    if (user) await db.recordLoginFailure(env.DB, user.id, now + LOCK_SECONDS, LOCK_THRESHOLD);
     return err("Invalid username or password.", 401);
   }
   await db.resetLoginFailures(env.DB, user.id);
@@ -194,10 +301,17 @@ async function issueSession(
   const tokenHash = await db.sha256Hex(token);
   const now = Math.floor(Date.now() / 1000);
   await db.createSession(env.DB, tokenHash, user.id, now + SESSION_TTL);
+  // A linked account lives in the Telegram id space, where the Telegram row
+  // owns the timezone — report the effective one, not the stale web row.
+  let timezone = user.timezone;
+  if (user.telegram_user_id) {
+    const tuser = await db.getUser(env.DB, user.telegram_user_id);
+    timezone = tuser?.timezone ?? DEFAULT_TZ;
+  }
   const resp = json({
     ok: true,
     username: user.username,
-    timezone: user.timezone,
+    timezone,
     linked: !!user.telegram_user_id,
     telegramUsername: user.telegram_username,
     ...extra,
@@ -221,7 +335,7 @@ async function startLink(user: AuthUser, env: Env): Promise<Response> {
   if (user.linked) return err("This account is already linked to Telegram.", 400);
   const now = Math.floor(Date.now() / 1000);
   await db.deleteExpiredLinkCodes(env.DB, now);
-  const code = toHex(crypto.getRandomValues(new Uint8Array(4))).toUpperCase(); // 8 hex chars
+  const code = generateCode();
   const codeHash = await db.sha256Hex(code);
   await db.createLinkCode(env.DB, codeHash, user.id, null, null, now, now + LINK_CODE_TTL);
   return json({
@@ -235,15 +349,23 @@ async function startLink(user: AuthUser, env: Env): Promise<Response> {
 /** Bot-first login: redeem a code issued by the bot's /web command. */
 async function loginWithCode(request: Request, env: Env, secure: boolean): Promise<Response> {
   const body = await readJson(request);
-  const code = String(body.code ?? "").trim().toUpperCase();
-  if (!/^[A-F0-9]{8}$/.test(code)) return err("Invalid code.", 400);
+  const code = normalizeCode(String(body.code ?? ""));
+  if (!isValidCode(code)) return err("Invalid code.", 400);
+  if (!(await allowRequest(request, env, "login-code", 30, 600))) {
+    return err("Too many attempts. Please try again later.", 429);
+  }
 
   const codeHash = await db.sha256Hex(code);
-  const lc = await db.getLinkCode(env.DB, codeHash);
-  await db.deleteLinkCode(env.DB, codeHash); // single use
   const now = Math.floor(Date.now() / 1000);
+  const lc = await db.getLinkCode(env.DB, codeHash);
   if (!lc || lc.expires_at <= now) {
+    await db.deleteLinkCode(env.DB, codeHash);
     return err("That code is invalid or expired. Send /web to the bot for a fresh one.", 400);
+  }
+  // Consume the code atomically: only the caller whose DELETE actually
+  // removed the row may proceed, so a code can't be redeemed twice.
+  if (!(await db.deleteLinkCode(env.DB, codeHash))) {
+    return err("That code has already been used. Send /web to the bot for a fresh one.", 400);
   }
   if (!lc.telegram_user_id) {
     return err("That code wasn't issued for web login. Get one by sending /web to the bot.", 400);
@@ -252,7 +374,7 @@ async function loginWithCode(request: Request, env: Env, secure: boolean): Promi
   const tgId = lc.telegram_user_id;
   // The Telegram-side user must exist so the cron sweep can deliver
   // notifications; the user's chat id equals their id in private chats.
-  await db.getOrCreateUser(env.DB, tgId, tgId);
+  const tuser = await db.getOrCreateUser(env.DB, tgId, tgId);
 
   let user = await db.getWebUserByTelegram(env.DB, tgId);
   if (!user) {
@@ -267,8 +389,12 @@ async function loginWithCode(request: Request, env: Env, secure: boolean): Promi
     const hash = await makePasswordHash(randomPass); // never used; code login is the entry
     await db.createWebUser(env.DB, username, hash);
     const created = await db.getWebUserByUsername(env.DB, username);
+    // Adopt the Telegram timezone so both sides agree from the start.
+    await db.setWebUserTimezone(env.DB, created!.id, tuser.timezone, tuser.tz_explicit === 1);
     await db.linkWebUserToTelegram(env.DB, created!.id, tgId, lc.telegram_username ?? null);
-    user = created;
+    // Re-read: the row fetched above predates the link, so it still reports
+    // "not linked" and the pre-link timezone.
+    user = (await db.getWebUserById(env.DB, created!.id)) ?? created;
   }
 
   return issueSession(user!, request, env, secure, { viaCode: true });
@@ -276,15 +402,20 @@ async function loginWithCode(request: Request, env: Env, secure: boolean): Promi
 
 // ── authenticated endpoints ──────────────────────────────────────────────────
 
-async function listReminders(user: AuthUser, env: Env): Promise<Response> {
+async function listReminders(user: AuthUser, env: Env, url: URL): Promise<Response> {
   const uid = reminderUserId(user);
   const now = Math.floor(Date.now() / 1000);
+  const limit = intParam(url, "limit", MAX_LIST_LIMIT, 1, MAX_LIST_LIMIT);
+  const offset = intParam(url, "offset", 0, 0, MAX_LIST_OFFSET);
   const [total, rows] = await Promise.all([
     db.countReminders(env.DB, uid),
-    db.listReminders(env.DB, uid, 200, 0),
+    db.listReminders(env.DB, uid, limit, offset),
   ]);
   return json({
     total,
+    count: rows.length,
+    limit,
+    offset,
     now,
     reminders: rows.map(r => ({
       id: r.id,
@@ -356,7 +487,13 @@ async function reminderAction(user: AuthUser, env: Env, id: number, action: stri
   switch (action) {
     case "done": {
       const updated = await db.markDone(env.DB, id, now, user.timezone);
-      return json({ ok: true, streak: updated.streak, bestStreak: updated.best_streak, nextDue: updated.next_due });
+      return json({
+        ok: true,
+        duplicate: updated.duplicate,
+        streak: updated.streak,
+        bestStreak: updated.best_streak,
+        nextDue: updated.next_due,
+      });
     }
     case "snooze": {
       const body = await readJson(request);
@@ -373,7 +510,9 @@ async function reminderAction(user: AuthUser, env: Env, id: number, action: stri
       const body = await readJson(request);
       const days = int(body.days);
       if (days === null || days < 1 || days > 3650) return err("Interval must be between 1 and 3650 days.", 400);
-      const nextDue = nextOccurrence(user.timezone, r.hour, r.minute, now);
+      // Keep the cycle anchored on the reminder's own due date, exactly like
+      // the bot's interval editor does.
+      const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, r.next_due, days, now);
       await db.updateInterval(env.DB, id, days, nextDue);
       return json({ ok: true, intervalDays: days, nextDue });
     }
@@ -399,15 +538,36 @@ async function statsApi(user: AuthUser, env: Env): Promise<Response> {
 
 // ── router ───────────────────────────────────────────────────────────────────
 
+/** Every route the API serves. Anything else is a plain 404. */
+const API_ROUTES = new Set([
+  "meta",
+  "register",
+  "login",
+  "login-code",
+  "logout",
+  "me",
+  "link",
+  "stats",
+  "reminders",
+  "timezone",
+]);
+
 export async function handleApi(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
   if (parts.length < 2 || parts[0] !== "api") return err("Not found.", 404);
   const method = request.method;
   const secure = url.protocol === "https:";
+  const route = parts[1];
 
+  // An unknown route is a 404 whether or not the caller is signed in —
+  // reporting it as "not authenticated" would leak which paths exist.
+  if (!API_ROUTES.has(route)) return err("Not found.", 404);
+
+  // ── public routes ──
   if (parts.length === 2) {
-    if (parts[1] === "meta") {
+    if (route === "meta") {
+      if (method !== "GET") return methodNotAllowed(["GET"]);
       return json({
         intervals: INTERVALS,
         tzPresets: TZ_PRESETS,
@@ -415,17 +575,31 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
         defaultTz: DEFAULT_TZ,
       });
     }
-    if (parts[1] === "register" && method === "POST") return register(request, env, secure);
-    if (parts[1] === "login" && method === "POST") return login(request, env, secure);
-    if (parts[1] === "login-code" && method === "POST") return loginWithCode(request, env, secure);
-    if (parts[1] === "logout" && method === "POST") return logout(request, env, secure);
+    if (route === "register") {
+      if (method !== "POST") return methodNotAllowed(["POST"]);
+      return register(request, env, secure);
+    }
+    if (route === "login") {
+      if (method !== "POST") return methodNotAllowed(["POST"]);
+      return login(request, env, secure);
+    }
+    if (route === "login-code") {
+      if (method !== "POST") return methodNotAllowed(["POST"]);
+      return loginWithCode(request, env, secure);
+    }
+    if (route === "logout") {
+      if (method !== "POST") return methodNotAllowed(["POST"]);
+      return logout(request, env, secure);
+    }
   }
 
   const user = await currentUser(request, env);
   if (!user) return err("Not authenticated.", 401);
 
+  // ── authenticated routes ──
   if (parts.length === 2) {
-    if (parts[1] === "me") {
+    if (route === "me") {
+      if (method !== "GET") return methodNotAllowed(["GET"]);
       return json({
         username: user.username,
         timezone: user.timezone,
@@ -433,13 +607,20 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
         telegramUsername: user.telegramUsername,
       });
     }
-    if (parts[1] === "link" && method === "POST") return startLink(user, env);
-    if (parts[1] === "stats") return statsApi(user, env);
-    if (parts[1] === "reminders") {
-      if (method === "GET") return listReminders(user, env);
-      if (method === "POST") return createReminder(user, env, request);
+    if (route === "link") {
+      if (method !== "POST") return methodNotAllowed(["POST"]);
+      return startLink(user, env);
     }
-    if (parts[1] === "timezone") {
+    if (route === "stats") {
+      if (method !== "GET") return methodNotAllowed(["GET"]);
+      return statsApi(user, env);
+    }
+    if (route === "reminders") {
+      if (method === "GET") return listReminders(user, env, url);
+      if (method === "POST") return createReminder(user, env, request);
+      return methodNotAllowed(["GET", "POST"]);
+    }
+    if (route === "timezone") {
       if (method === "GET") return json({ timezone: user.timezone });
       if (method === "POST") {
         const body = await readJson(request);
@@ -453,10 +634,11 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
         }
         return json({ ok: true, timezone: tz });
       }
+      return methodNotAllowed(["GET", "POST"]);
     }
   }
 
-  if (parts.length >= 3 && parts[1] === "reminders") {
+  if (parts.length >= 3 && route === "reminders") {
     const id = Number(parts[2]);
     if (!Number.isInteger(id) || id <= 0) return err("Not found.", 404);
     if (parts.length === 3) {
@@ -467,8 +649,14 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
         await db.deleteReminder(env.DB, id);
         return json({ ok: true });
       }
+      return methodNotAllowed(["GET", "DELETE"]);
     }
     if (parts.length === 4) {
+      // Every action changes state, so it has to be a POST. Accepting GET
+      // here would let a link or a redirect complete, snooze or pause a
+      // reminder: the session cookie is SameSite=Lax, which *is* sent on
+      // cross-site top-level navigations.
+      if (method !== "POST") return methodNotAllowed(["POST"]);
       return reminderAction(user, env, id, parts[3], request);
     }
   }
