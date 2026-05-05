@@ -14,8 +14,15 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/webhook") {
+      const expected = env.TELEGRAM_WEBHOOK_SECRET;
+      if (!expected) {
+        // Falling back to "accept everything" would leave the bot's update
+        // endpoint open to anyone who guesses the URL.
+        console.error("webhook: TELEGRAM_WEBHOOK_SECRET is not configured — refusing the update");
+        return new Response("Webhook secret not configured", { status: 503 });
+      }
       const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-      if (env.TELEGRAM_WEBHOOK_SECRET && secret !== env.TELEGRAM_WEBHOOK_SECRET) {
+      if (secret !== expected) {
         return new Response("Unauthorized", { status: 401 });
       }
       const update = (await request.json()) as Update;
