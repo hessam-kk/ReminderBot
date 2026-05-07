@@ -43,8 +43,8 @@
         </div>
         <div id="auth-code-field" class="field hidden">
           <span>Login code</span>
-          <input id="auth-code" type="text" maxlength="8" pattern="[A-Fa-f0-9]{8}"
-                 placeholder="e.g. A1B2C3D4" autocomplete="one-time-code" />
+          <input id="auth-code" type="text" maxlength="24" inputmode="latin"
+                 placeholder="e.g. 4K2M9XQ7ZP3RTW6D" autocomplete="one-time-code" />
         </div>
         <p id="auth-note" class="note">Tip: you can use the same reminders as your Telegram bot — just keep them in sync.</p>
         <p id="auth-telegram-note" class="note hidden">Send <code>/web</code> to the bot in Telegram to get a code — your account is created and connected automatically.</p>
@@ -185,7 +185,7 @@
       </div>
       <p class="link-step">1. Open the bot in Telegram</p>
       <p class="link-step">2. Send this code:</p>
-      <div class="link-code" id="link-code">••••••••</div>
+      <div class="link-code" id="link-code">••••••••••••••••</div>
       <p class="link-copy">Send it as <code>/link &lt;code&gt;</code> to the bot. We'll detect it automatically.</p>
       <p class="hint" id="link-status">Waiting for the code to be used…</p>
       <div class="modal-foot">
