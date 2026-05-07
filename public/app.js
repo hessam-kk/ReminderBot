@@ -59,6 +59,16 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+/**
+ * Canonical form of a one-time code: upper case, no spaces or dashes, with
+ * the Crockford aliases folded in (O -> 0, I/L -> 1). The server normalises
+ * the same way, so both sides hash identical strings.
+ */
+const CODE_RE = /^[0-9A-HJKMNP-TV-Z]{16}$/;
+function normalizeCode(s) {
+  return String(s).toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     credentials: "same-origin",
@@ -157,8 +167,8 @@ function setupAuth() {
     $("#auth-submit").disabled = true;
     try {
       if (mode === "telegram") {
-        const code = $("#auth-code").value.trim().toUpperCase();
-        if (!/^[A-F0-9]{8}$/.test(code)) throw new Error("Enter the 8-character code from the bot.");
+        const code = normalizeCode($("#auth-code").value);
+        if (!CODE_RE.test(code)) throw new Error("Enter the 16-character code from the bot.");
         await api("/api/login-code", { method: "POST", body: JSON.stringify({ code }) });
       } else {
         const username = $("#auth-username").value.trim();
@@ -195,7 +205,7 @@ async function enterApp() {
   $("#app-view").classList.remove("hidden");
   $("#brand-user").textContent = `Signed in as ${esc(me.username)}`;
   buildTzSelect();
-  await refresh();
+  await refresh(me);
 }
 
 function buildTzSelect() {
@@ -252,15 +262,41 @@ function closeTzModal() {
   $("#tz-modal-backdrop").classList.add("hidden");
 }
 
-async function refresh() {
-  const [list, stats, me] = await Promise.all([api("/api/reminders"), api("/api/stats"), api("/api/me")]);
+async function refresh(meOverride) {
+  const [list, stats] = await Promise.all([loadReminders(), api("/api/stats")]);
   state.reminders = list.reminders;
   state.stats = stats;
-  state.tz = me.timezone;
-  state.me = me;
+  if (meOverride) {
+    state.me = meOverride;
+    state.tz = meOverride.timezone;
+  } else {
+    const me = await api("/api/me");
+    state.me = me;
+    state.tz = me.timezone;
+  }
   renderStats();
   renderList();
   renderLinkState();
+}
+
+/**
+ * Load every reminder, page by page.
+ *
+ * The API is paginated, so a single request would silently truncate the list
+ * (and make the tab counts disagree with the totals) once an account has
+ * more than one page of reminders.
+ */
+async function loadReminders() {
+  const limit = 200;
+  let reminders = [];
+  let total = 0;
+  for (let offset = 0; ; offset += limit) {
+    const data = await api(`/api/reminders?limit=${limit}&offset=${offset}`);
+    total = data.total;
+    reminders = reminders.concat(data.reminders || []);
+    if (reminders.length >= total || !data.reminders || data.reminders.length === 0) break;
+  }
+  return { total, reminders };
 }
 
 /* ── Telegram linking ─────────────────────────────────────────────────────── */
@@ -295,6 +331,7 @@ async function startLinkFlow() {
       const me = await api("/api/me");
       if (me.linked) {
         clearInterval(linkPoll);
+        state.me = me;
         $("#link-modal-backdrop").classList.add("hidden");
         toast("🔗 Connected! Bot and web now share one list");
         await refresh();
@@ -354,6 +391,10 @@ function renderList() {
     if (!r.active) { paused.push(r); continue; }
     (dayDiff(state.tz, r.nextDue, now) <= 0 ? today : upcoming).push(r);
   }
+  // Sort by due date — the API returns them in creation order.
+  today.sort((a, b) => a.nextDue - b.nextDue);
+  upcoming.sort((a, b) => a.nextDue - b.nextDue);
+  paused.sort((a, b) => a.nextDue - b.nextDue);
   $("#count-today").textContent = today.length;
   $("#count-upcoming").textContent = upcoming.length;
   $("#count-paused").textContent = paused.length;
@@ -425,7 +466,7 @@ async function onAction(e) {
   try {
     if (act === "done") {
       const r = await api(`/api/reminders/${id}/done`, { method: "POST" });
-      toast(`🎉 Done! Streak ${r.streak}`);
+      toast(r.duplicate ? "✅ Already marked done" : `🎉 Done! Streak ${r.streak}`);
     } else if (act === "snooze1h" || act === "snooze1d") {
       await api(`/api/reminders/${id}/snooze`, { method: "POST", body: JSON.stringify({ seconds: act === "snooze1d" ? 86400 : 3600 }) });
       toast(`⏰ Snoozed ${act === "snooze1d" ? "1 day" : "1 hour"}`);
@@ -511,7 +552,10 @@ function openIntervalModal(id) {
   $("#f-title").closest(".field").style.display = "none";
   document.querySelectorAll("#modal-form .field")[2].style.display = "none"; // start group
   document.querySelectorAll("#modal-form .field")[3].style.display = "none"; // time group
-  initIntervalChips(0);
+  // Preselect the reminder's current interval so the editor shows the value
+  // that is actually in effect instead of an empty chip group.
+  const current = state.reminders.find((r) => r.id === id);
+  initIntervalChips(current ? current.intervalDays : null);
   showModal();
 }
 
@@ -530,7 +574,9 @@ function hideModal() {
 }
 
 function initModalDefaults() {
-  initIntervalChips(0);
+  // `null` means "nothing chosen yet" — the submit handler then asks for a
+  // choice instead of silently posting an invalid interval (0).
+  initIntervalChips(null);
   initStartChips(0);
   initTimeChips("09:00");
   // reset custom inputs
@@ -717,7 +763,7 @@ applyTheme(effectiveTheme());
 
 (async () => {
   try {
-    await api("/api/me");
+    // enterApp() loads /api/me itself; it throws 401 when signed out.
     await enterApp();
   } catch {
     $("#auth-view").classList.remove("hidden");
