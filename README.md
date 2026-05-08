@@ -37,7 +37,7 @@ you on schedule — with inline buttons for everything.
 - 🌗 **Light/dark theme** — toggle with a sun/moon button (persisted), or follow your OS
 - 🔍 **Polish** — SVG icon set, hover tooltips on every control, themed scrollbars, custom-IANA timezone picker, show/hide password toggle
 - 🔗 **One account, both UIs** — link your web account to Telegram with a one-time code (`/link <code>` in the bot, code from the web app); after linking, bot and web share a single reminder list and the bot keeps delivering the notifications
-- 🪪 **Bot-first login** — send `/web` to the bot, get an 8-char code, enter it under the “Telegram” tab on the web app; your account is created, linked, and you're signed in — no username/password needed
+- 🪪 **Bot-first login** — send `/web` to the bot, get a 16-character code, enter it under the “Telegram” tab on the web app; your account is created, linked, and you're signed in — no username/password needed
 
 Feature-for-feature, the bot and web are kept in sync (see the module note
 below); anything you can do in one, you can do in the other.
@@ -46,6 +46,30 @@ The cron sweep runs **every 5 minutes**; reminders fire at the item's chosen
 local time (e.g. 09:00 Tehran) on its interval. Unlinked web accounts follow
 the same schedule and show as “due” on the page; linking them to Telegram
 also wires up push notifications.
+
+## How the schedule stays put
+
+A reminder's next occurrence is derived from **its own scheduled due date**,
+not from the moment the bot happens to run. A reminder that is due every two
+weeks therefore stays on a two-week rhythm even when the cron is late, the
+worker is redeployed, or you mark it done a day after the fact — the cycle
+keeps the phase that the backdated start established. The cycle is measured
+in local calendar days, so DST shifts and half-hour timezones never move a
+reminder onto the wrong day.
+
+## Security notes
+
+- One-time codes are 80 bits of Crockford base32 (16 characters). They are
+  stored as a SHA-256 hash, which only helps because the preimage space is far
+  too large to brute-force, and each code can be redeemed exactly once.
+- The session cookie is `HttpOnly` + `SameSite=Lax`, and every state-changing
+  API route requires `POST`, so a link can never complete or snooze a
+  reminder.
+- The webhook refuses updates unless `TELEGRAM_WEBHOOK_SECRET` is configured,
+  and duplicate Telegram deliveries are de-duplicated by `update_id`.
+- Sign-up, sign-in and code redemption are rate limited per client IP.
+- The web app is served with a strict `Content-Security-Policy` and cannot be
+  framed.
 
 ## Project layout
 
@@ -59,8 +83,13 @@ src/keyboards.ts — every inline keyboard
 src/time.ts      — timezone-aware scheduling math (DST-safe)
 src/web.ts       — web API: PBKDF2 auth, session cookies, user-scoped CRUD, link & login codes, custom timezone
 src/telegram.ts  — Telegram Bot API client
+src/codes.ts     — one-time codes (80-bit Crockford base32)
+src/config.ts    — shared non-secret configuration
+src/util.ts      — small helpers (bounded concurrency)
 public/          — browser frontend (index.html, style.css, app.js), served as static assets
+public/_headers  — security headers for the static assets
 migrations/      — D1 schema
+tests/           — unit + integration tests (`npm test`)
 ```
 
 ## Deploy
@@ -138,6 +167,25 @@ npx wrangler dev --test-scheduled
 curl -X POST "http://localhost:8787/__scheduled?cron=*/5+*+*+*+*"
 ```
 
+## Tests
+
+```bash
+npm run typecheck
+npm test
+```
+
+`npm test` runs the unit suites (scheduling math, web-UI logic) and, when a
+dev server is listening on `:8787`, the API and bot integration suites too:
+
+```bash
+npm run db:local && npm run dev   # in another terminal
+npm test
+```
+
+The integration suites talk to the **local** D1 database and use throwaway
+accounts; the bot suite needs `TELEGRAM_WEBHOOK_SECRET` (it falls back to
+`.dev.vars`).
+
 ## Commands
 
 | Command | Action |
@@ -147,6 +195,6 @@ curl -X POST "http://localhost:8787/__scheduled?cron=*/5+*+*+*+*"
 | `/list`, `/myreminders` | Manage reminders |
 | `/stats` | Streaks, completions, upcoming |
 | `/timezone` | Change timezone (default Tehran, presets + custom IANA) |
-| `/web` | Get an 8-char code to sign in to the web app (bot-first login) |
+| `/web` | Get a 16-character code to sign in to the web app (bot-first login) |
 | `/link <code>` | Link this Telegram account to your web account |
 | `/cancel` | Cancel the current flow |
