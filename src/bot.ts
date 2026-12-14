@@ -27,7 +27,18 @@ export async function handleUpdate(update: Update, env: Env): Promise<void> {
     // Telegram may deliver the same update twice. Claiming the id keeps a
     // redelivery from counting a completion (or a streak) a second time.
     if (typeof update?.update_id === "number") {
-      const claimed = await db.claimUpdate(env.DB, update.update_id, Math.floor(Date.now() / 1000));
+      let claimed: boolean;
+      try {
+        claimed = await db.claimUpdate(env.DB, update.update_id, Math.floor(Date.now() / 1000));
+      } catch (e) {
+        // Fail open. The claim is an optimisation, and an error here means
+        // nothing was recorded — so processing is safe. Failing closed would
+        // silently drop *every* update whenever the schema drifts (a deploy
+        // without `npm run db:remote`, i.e. no update_log table), which
+        // presents as "the bot ignores all buttons and commands".
+        console.error("claimUpdate failed — processing without de-duplication:", e);
+        claimed = true;
+      }
       if (!claimed) return;
     }
     if (update.message) await handleMessage(update.message, env);
