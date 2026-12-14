@@ -28,8 +28,26 @@ function sql(file) {
 }
 
 let cookie = "";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** wrangler dev can drop a localhost connection while the fixtures run
+ * against the same SQLite file; retry network errors so one dropped
+ * connection doesn't fail the whole suite. */
+async function fetchRetry(url, init) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (e) {
+      lastErr = e;
+      await sleep(300 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
 async function api(method, path, body) {
-  const res = await fetch(`${base}${path}`, {
+  const res = await fetchRetry(`${base}${path}`, {
     method,
     headers: {
       ...(body ? { "Content-Type": "application/json" } : {}),
@@ -67,7 +85,7 @@ console.log("\n--- FINDING #12: an unknown route is a 404, not a 401 ---\n");
 {
   const r = await api("GET", "/api/nope");
   check("unknown path -> 404", r.status, 404);
-  const anon = await fetch(`${base}/api/nope`);
+  const anon = await fetchRetry(`${base}/api/nope`);
   check("unknown path (anonymous) -> 404", anon.status, 404);
 }
 
