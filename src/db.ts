@@ -28,6 +28,8 @@ export interface ReminderRow {
   best_streak: number;
   last_done_at: number | null;
   created_at: number;
+  /** Cycle the cron last notified for (due epoch), or NULL when none is outstanding. */
+  pending_cycle_due: number | null;
 }
 
 export interface StateRow {
@@ -68,10 +70,15 @@ export interface WebUserRow {
 
 export async function createWebUser(db: D1Database, username: string, passwordHash: string): Promise<WebUserRow> {
   const created = nowSec();
-  await db
-    .prepare("INSERT INTO web_users (username, password_hash, created_at) VALUES (?, ?, ?)")
+  // RETURNING gives us the inserted row directly — no racy re-SELECT by
+  // username, and a duplicate username fails here with UNIQUE (callers map
+  // that to a 409 instead of a 500).
+  const { results } = await db
+    .prepare("INSERT INTO web_users (username, password_hash, created_at) VALUES (?, ?, ?) RETURNING *")
     .bind(username, passwordHash, created)
-    .run();
+    .all<WebUserRow>();
+  const row = results[0];
+  if (row) return row;
   return {
     id: Number((await db.prepare("SELECT id FROM web_users WHERE username = ?").bind(username).first())?.id ?? 0),
     username,
@@ -248,12 +255,23 @@ export async function linkWebUserAndMigrate(
   timezone: { tz: string; explicit: boolean } | null
 ): Promise<number> {
   const statements = [
+    // Only link an unlinked account: two different codes redeemed for the
+    // same web account concurrently must not both "win" with the last
+    // write silently taking the link (and stranding the reminders the
+    // first redemption moved into its own Telegram id space).
     db
-      .prepare("UPDATE web_users SET telegram_user_id = ?, telegram_username = ? WHERE id = ?")
+      .prepare(
+        "UPDATE web_users SET telegram_user_id = ?, telegram_username = ? WHERE id = ? AND telegram_user_id IS NULL"
+      )
       .bind(telegramUserId, telegramUsername, webUserId),
+    // Move reminders only when the link above actually landed on *this*
+    // Telegram account (statements in a batch run sequentially).
     db
-      .prepare("UPDATE reminders SET user_id = ? WHERE user_id = ?")
-      .bind(telegramUserId, WEB_ID_BASE + webUserId),
+      .prepare(
+        `UPDATE reminders SET user_id = ?
+         WHERE user_id = ? AND EXISTS (SELECT 1 FROM web_users WHERE id = ? AND telegram_user_id = ?)`
+      )
+      .bind(telegramUserId, WEB_ID_BASE + webUserId, webUserId, telegramUserId),
   ];
   if (timezone) {
     statements.push(
@@ -263,6 +281,8 @@ export async function linkWebUserAndMigrate(
     );
   }
   const results = await db.batch(statements);
+  // -1: the web account was already linked by the time we got here.
+  if ((results[0]?.meta.changes ?? 0) === 0) return -1;
   return results[1]?.meta.changes ?? 0;
 }
 
@@ -281,20 +301,23 @@ export async function linkWebUserToTelegram(
 // ── users ────────────────────────────────────────────────────────────────────
 
 export async function getOrCreateUser(db: D1Database, userId: number, chatId?: number): Promise<UserRow> {
+  const created = nowSec();
+  // Only a positive (private) chat id may become the notification target;
+  // a group/channel id would leak reminders to everyone in it. INSERT OR
+  // IGNORE makes concurrent first contacts safe instead of racing the PK.
+  const chat = chatId && chatId > 0 ? chatId : userId;
+  await db
+    .prepare("INSERT OR IGNORE INTO users (id, chat_id, timezone, created_at) VALUES (?, ?, ?, ?)")
+    .bind(userId, chat, DEFAULT_TZ, created)
+    .run();
   const existing = await db.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first<UserRow>();
   if (existing) {
-    if (chatId && chatId !== existing.chat_id) {
+    if (chatId && chatId > 0 && chatId !== existing.chat_id) {
       await db.prepare("UPDATE users SET chat_id = ? WHERE id = ?").bind(chatId, userId).run();
       existing.chat_id = chatId;
     }
     return existing;
   }
-  const created = nowSec();
-  const chat = chatId ?? userId;
-  await db
-    .prepare("INSERT INTO users (id, chat_id, timezone, created_at) VALUES (?, ?, ?, ?)")
-    .bind(userId, chat, DEFAULT_TZ, created)
-    .run();
   return {
     id: userId,
     chat_id: chat,
@@ -329,9 +352,22 @@ export async function setTimezone(
     .run();
 }
 
-/** Record when the last `/web` login code was issued to a user. */
-export async function setWebCodeAt(db: D1Database, userId: number, at: number): Promise<void> {
-  await db.prepare("UPDATE users SET web_code_at = ? WHERE id = ?").bind(at, userId).run();
+/**
+ * Atomically claim the `/web` cooldown slot: stamp `at` only when nobody
+ * has stamped within `cooldownSeconds` before it. Two parallel `/web`
+ * presses can't both pass, unlike a read-check-write sequence.
+ */
+export async function claimWebCodeAt(
+  db: D1Database,
+  userId: number,
+  at: number,
+  cooldownSeconds: number
+): Promise<boolean> {
+  const res = await db
+    .prepare("UPDATE users SET web_code_at = ? WHERE id = ? AND web_code_at <= ?")
+    .bind(at, userId, at - cooldownSeconds)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
 }
 
 // ── daily digest ─────────────────────────────────────────────────────────────
@@ -355,15 +391,21 @@ export interface DigestUser {
  * The "today" window is computed per user in JS because each user has their
  * own timezone.
  */
-export async function getDigestUsers(db: D1Database): Promise<DigestUser[]> {
+export async function getDigestUsers(db: D1Database, now: number): Promise<DigestUser[]> {
+  // Bound the scan: a digest only ever lists reminders due by the end of
+  // the user's local day (≤ ~24h away in any timezone), plus overdue ones.
+  // now + 2d covers every offset with margin and keeps far-future
+  // reminders out of this every-5-minutes query.
   const { results } = await db
     .prepare(
       `SELECT u.id, u.chat_id, u.timezone, u.digest_sent_at,
               r.id AS reminder_id, r.title, r.next_due
        FROM users u
        JOIN reminders r ON r.user_id = u.id AND r.active = 1
+       WHERE r.next_due < ?
        ORDER BY u.id, r.next_due`
     )
+    .bind(now + 2 * 86400)
     .all<{
       id: number;
       chat_id: number;
@@ -529,6 +571,7 @@ export async function createReminder(
     best_streak: 0,
     last_done_at: null,
     created_at: created,
+    pending_cycle_due: null,
   };
 }
 
@@ -555,6 +598,7 @@ export async function countReminders(db: D1Database, userId: number): Promise<nu
 }
 
 export async function getReminder(db: D1Database, id: number): Promise<ReminderRow | null> {
+  if (!Number.isInteger(id) || id <= 0) return null;
   return db.prepare("SELECT * FROM reminders WHERE id = ?").bind(id).first<ReminderRow>();
 }
 
@@ -581,20 +625,34 @@ export async function markDone(db: D1Database, id: number, now: number, tz: stri
 
   // The same reminder is reachable from the digest and from the due
   // notification, so a second tap a moment later must not count twice.
+  // The dedupe is folded into the UPDATE itself (`last_done_at` guard), so
+  // two concurrent taps can't both pass a read-check-write sequence —
+  // exactly one UPDATE lands, the loser re-reads and reports duplicate.
   if (r.last_done_at !== null && now - r.last_done_at < DONE_DEDUPE_SECONDS) {
     return { ...r, duplicate: true };
   }
 
   // The next occurrence is derived from the reminder's own due date, so the
   // recurring cycle keeps its original phase even when the completion (or
-  // the delivery) happens late.
-  const nextDue = nextCycleOccurrence(tz, r.hour, r.minute, r.next_due, r.interval_days, now);
-  await db
+  // the delivery) happens late. When the cron already notified this cycle
+  // it advanced next_due and recorded the notified cycle in
+  // pending_cycle_due — anchor on that, or Done would skip an occurrence.
+  const anchorDue = r.pending_cycle_due ?? r.next_due;
+  const nextDue = nextCycleOccurrence(tz, r.hour, r.minute, anchorDue, r.interval_days, now);
+  const res = await db
     .prepare(
-      "UPDATE reminders SET streak = streak + 1, best_streak = MAX(best_streak, streak + 1), last_done_at = ?, next_due = ? WHERE id = ?"
+      `UPDATE reminders
+       SET streak = streak + 1, best_streak = MAX(best_streak, streak + 1),
+           last_done_at = ?, next_due = ?, pending_cycle_due = NULL
+       WHERE id = ? AND (last_done_at IS NULL OR last_done_at <= ?)`
     )
-    .bind(now, nextDue, id)
+    .bind(now, nextDue, id, now - DONE_DEDUPE_SECONDS)
     .run();
+  if ((res.meta.changes ?? 0) === 0) {
+    const fresh = await getReminder(db, id);
+    if (fresh) return { ...fresh, duplicate: true };
+    return { ...r, duplicate: true };
+  }
   await db.prepare("INSERT INTO done_history (reminder_id, done_at) VALUES (?, ?)").bind(id, now).run();
   return {
     ...r,
@@ -602,6 +660,7 @@ export async function markDone(db: D1Database, id: number, now: number, tz: stri
     best_streak: Math.max(r.best_streak, r.streak + 1),
     last_done_at: now,
     next_due: nextDue,
+    pending_cycle_due: null,
     duplicate: false,
   };
 }
@@ -610,40 +669,100 @@ export async function snooze(db: D1Database, id: number, until: number): Promise
   await db.prepare("UPDATE reminders SET next_due = ? WHERE id = ?").bind(until, id).run();
 }
 
-export async function advanceNextDue(db: D1Database, id: number, nextDue: number): Promise<void> {
-  await db.prepare("UPDATE reminders SET next_due = ? WHERE id = ?").bind(nextDue, id).run();
+/**
+ * Where a snooze should land. From the fired notification (cron claimed it:
+ * `pending_cycle_due` set, `next_due` already the *next* cycle) a snooze is
+ * a nudge from now. From the item view before anything fired, it must be
+ * relative to the upcoming due date — otherwise "+1d" on a reminder due in
+ * 30 days would make it fire tomorrow.
+ */
+export function snoozedDue(r: ReminderRow, now: number, seconds: number): number {
+  const s = seconds === 3600 ? 3600 : 86400;
+  if (r.pending_cycle_due != null || r.next_due <= now) return now + s;
+  return r.next_due + s;
+}
+
+/**
+ * Atomically claim a due reminder for delivery: advance it to its next cycle
+ * and record the cycle being notified in `pending_cycle_due`, but only if
+ * `next_due` is still the value we read. Overlapping cron ticks (or a user
+ * action in between) make the loser's UPDATE match 0 rows, so the same
+ * reminder is never sent twice.
+ */
+export async function claimDueReminder(
+  db: D1Database,
+  id: number,
+  expectedNextDue: number,
+  newNextDue: number,
+  pendingDue: number
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      "UPDATE reminders SET next_due = ?, pending_cycle_due = ? WHERE id = ? AND next_due = ? AND active = 1"
+    )
+    .bind(newNextDue, pendingDue, id, expectedNextDue)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
+}
+
+/** Undo a claim whose send failed transiently — only if nothing else changed the row since. */
+export async function releaseDueClaim(
+  db: D1Database,
+  id: number,
+  claimedNextDue: number,
+  pendingDue: number,
+  originalNextDue: number
+): Promise<void> {
+  await db
+    .prepare(
+      "UPDATE reminders SET next_due = ?, pending_cycle_due = NULL WHERE id = ? AND next_due = ? AND pending_cycle_due = ?"
+    )
+    .bind(originalNextDue, id, claimedNextDue, pendingDue)
+    .run();
 }
 
 export async function toggleActive(db: D1Database, id: number): Promise<number> {
-  const r = await getReminder(db, id);
-  if (!r) return 0;
-  const next = r.active ? 0 : 1;
-  await db.prepare("UPDATE reminders SET active = ? WHERE id = ?").bind(next, id).run();
-  return next;
+  // Single atomic flip: concurrent taps toggle twice instead of both
+  // reading the same value and writing the same one.
+  const row = await db
+    .prepare("UPDATE reminders SET active = 1 - active WHERE id = ? RETURNING active")
+    .bind(id)
+    .first<{ active: number }>();
+  return row?.active ?? 0;
 }
 
 export async function updateInterval(db: D1Database, id: number, days: number, nextDue: number): Promise<void> {
   await db
-    .prepare("UPDATE reminders SET interval_days = ?, next_due = ? WHERE id = ?")
+    .prepare("UPDATE reminders SET interval_days = ?, next_due = ?, pending_cycle_due = NULL WHERE id = ?")
     .bind(days, nextDue, id)
     .run();
 }
 
 export async function deactivate(db: D1Database, id: number): Promise<void> {
-  await db.prepare("UPDATE reminders SET active = 0 WHERE id = ?").bind(id).run();
+  await db.prepare("UPDATE reminders SET active = 0, pending_cycle_due = NULL WHERE id = ?").bind(id).run();
 }
 
-export async function getDueReminders(db: D1Database, now: number): Promise<ReminderRow[]> {
+export interface DueReminderRow extends ReminderRow {
+  chat_id: number;
+  user_timezone: string;
+}
+
+export async function getDueReminders(db: D1Database, now: number): Promise<DueReminderRow[]> {
   // Only reminders that belong to a Telegram user: a web-only account has no
   // chat to deliver to, and without this join its reminders would be
-  // re-fetched on every tick forever.
+  // re-fetched on every tick forever. Chat/timezone ride along on the same
+  // row so delivery needs no second query per reminder. LIMIT bounds one
+  // tick's work after a long outage; the rest drain on the next ticks.
   const { results } = await db
     .prepare(
-      `SELECT r.* FROM reminders r JOIN users u ON u.id = r.user_id
-       WHERE r.active = 1 AND r.next_due <= ?`
+      `SELECT r.*, u.chat_id AS chat_id, u.timezone AS user_timezone
+       FROM reminders r JOIN users u ON u.id = r.user_id
+       WHERE r.active = 1 AND r.next_due <= ?
+       ORDER BY r.next_due ASC
+       LIMIT 500`
     )
     .bind(now)
-    .all<ReminderRow>();
+    .all<DueReminderRow>();
   return results;
 }
 
