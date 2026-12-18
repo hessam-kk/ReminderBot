@@ -17,6 +17,7 @@ import {
   startKeyboard,
   startLabel,
   timeKeyboard,
+  truncate,
   tzKeyboard,
 } from "./keyboards";
 
@@ -57,11 +58,21 @@ async function handleMessage(msg: any, env: Env): Promise<void> {
   // chat id instead would create a bogus account and point notifications at
   // the channel.
   if (!chatId || !userId) return;
+  // Private chats only: in a group, creating an account keyed to the group
+  // chat would point that user's notifications (and reminder titles) at
+  // the whole group. Telegram always sends chat.type; a missing type is
+  // tolerated for synthetic updates.
+  const chatType: string | undefined = msg.chat?.type;
+  if ((chatType && chatType !== "private") || chatId < 0) return;
   const text: string = (msg.text ?? "").trim();
   await db.getOrCreateUser(env.DB, userId, chatId);
 
   if (text.startsWith("/")) {
-    const cmd = text.split(/\s+/)[0].toLowerCase();
+    // Strip any "@BotName" suffix (clients append it in groups).
+    const cmd = text.split(/\s+/)[0].toLowerCase().split("@")[0];
+    // An unrelated command abandons any in-progress flow, so the next
+    // plain message isn't silently swallowed as its next step.
+    if (cmd !== "/add" && cmd !== "/cancel") await db.clearState(env.DB, userId);
     switch (cmd) {
       case "/start":
       case "/help":
@@ -109,7 +120,18 @@ async function handleMessage(msg: any, env: Env): Promise<void> {
     );
     return;
   }
-  const data = JSON.parse(st.data || "{}");
+  const data = parseStateData(st.data);
+
+  if (st.state === "interval") {
+    // Waiting for a button tap; free text here used to be silently dropped.
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "Please tap one of the interval buttons above 👆 (or ❌ Cancel to start over).",
+      {}
+    );
+    return;
+  }
 
   if (st.state === "title") {
     const title = text.slice(0, 200);
@@ -203,6 +225,10 @@ async function handleMessage(msg: any, env: Env): Promise<void> {
     );
     return;
   }
+
+  // Unknown/legacy state name: drop it instead of wedging the user.
+  await db.clearState(env.DB, userId);
+  await tg.sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, "That flow has expired. Try /help to see what I can do.", {});
 }
 
 // ── callbacks (inline buttons) ───────────────────────────────────────────────
@@ -213,10 +239,16 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
   const messageId: number | undefined = cb.message?.message_id;
   const userId: number = cb.from?.id;
   if (!chatId || !userId) return;
+  // Private chats only, same reason as in handleMessage.
+  const chatType: string | undefined = cb.message?.chat?.type;
+  if ((chatType && chatType !== "private") || chatId < 0) return;
 
   const [action, a, b, c] = data.split("|");
   let toast: string | undefined;
 
+  // The callback must always be answered, even when a handler throws —
+  // otherwise Telegram shows an endless loading spinner on the button.
+  try {
   switch (action) {
     case "noop":
       break;
@@ -233,8 +265,20 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
 
     case "add_iv": {
       const st = await db.getState(env.DB, userId);
-      if (!st) break;
-      const d = JSON.parse(st.data || "{}");
+      // Only the interval step may consume this button. A stale keyboard
+      // still sitting in the chat history must not hijack whatever flow
+      // happens to be active now.
+      if (!st || st.state !== "interval") break;
+      const d = parseStateData(st.data);
+      if (!d.title) {
+        await db.clearState(env.DB, userId);
+        break;
+      }
+      const days = Number(a);
+      if (a !== "custom" && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+        toast = "Invalid interval.";
+        break;
+      }
       if (messageId) await tg.deleteMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId);
       if (a === "custom") {
         await db.setState(env.DB, userId, "days", d);
@@ -245,7 +289,7 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
           {}
         );
       } else {
-        await db.setState(env.DB, userId, "start", { ...d, days: parseInt(a, 10) });
+        await db.setState(env.DB, userId, "start", { ...d, days });
         await askStart(chatId, userId, env);
       }
       break;
@@ -253,8 +297,19 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
 
     case "st": {
       const st = await db.getState(env.DB, userId);
-      if (!st) break;
-      const d = JSON.parse(st.data || "{}");
+      if (!st || st.state !== "start") break;
+      const d = parseStateData(st.data);
+      if (!d.title || !Number.isInteger(d.days)) {
+        await db.clearState(env.DB, userId);
+        break;
+      }
+      if (a !== "back" && a !== "custom") {
+        const off = Number(a);
+        if (!Number.isInteger(off) || off < 0 || off > 5000) {
+          toast = "Invalid start.";
+          break;
+        }
+      }
       if (messageId) await tg.deleteMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId);
       if (a === "back") {
         await db.setState(env.DB, userId, "interval", d);
@@ -273,7 +328,7 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
           {}
         );
       } else {
-        await db.setState(env.DB, userId, "time", { ...d, offset: parseInt(a, 10) || 0 });
+        await db.setState(env.DB, userId, "time", { ...d, offset: Number(a) || 0 });
         await askTime(chatId, userId, env);
       }
       break;
@@ -281,10 +336,14 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
 
     case "add_time": {
       const st = await db.getState(env.DB, userId);
-      if (!st) break;
-      const d = JSON.parse(st.data || "{}");
-      if (messageId) await tg.deleteMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId);
+      if (!st || st.state !== "time") break;
+      const d = parseStateData(st.data);
+      if (!d.title || !Number.isInteger(d.days)) {
+        await db.clearState(env.DB, userId);
+        break;
+      }
       if (a === "custom") {
+        if (messageId) await tg.deleteMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId);
         await db.setState(env.DB, userId, "time", d);
         await tg.sendMessage(
           env.TELEGRAM_BOT_TOKEN,
@@ -293,17 +352,26 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
           {}
         );
       } else {
-        const [h, m] = a.split(":").map(Number);
-        await finishAdd(chatId, userId, d, h, m, env);
+        const m = a.split(":").map(Number);
+        const [h, min] = m;
+        if (m.length !== 2 || !Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+          toast = "Invalid time.";
+          break;
+        }
+        if (messageId) await tg.deleteMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId);
+        await finishAdd(chatId, userId, d, h, min, env);
       }
       break;
     }
 
     case "list":
+      // Navigating away abandons any in-progress text flow (see handleMessage).
+      await db.clearState(env.DB, userId);
       await showList(chatId, userId, parseInt(a ?? "0", 10) || 0, env, messageId);
       break;
 
     case "item":
+      await db.clearState(env.DB, userId);
       await showItem(chatId, userId, parseInt(a, 10), parseInt(b ?? "0", 10) || 0, env, messageId);
       break;
 
@@ -354,6 +422,11 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
     case "edit_iv": {
       const id = parseInt(a, 10);
       const page = parseInt(c ?? "0", 10) || 0;
+      const days = Number(b);
+      if (b !== "custom" && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+        toast = "Invalid interval.";
+        break;
+      }
       if (b === "custom") {
         await db.setState(env.DB, userId, "edit_days", { editId: id });
         await tg.sendMessage(
@@ -363,32 +436,37 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
           {}
         );
       } else {
-        await applyEditInterval(chatId, userId, id, parseInt(b, 10), env, messageId);
+        await applyEditInterval(chatId, userId, id, days, env, messageId);
       }
       break;
     }
 
     case "stats":
+      await db.clearState(env.DB, userId);
       await showStats(chatId, userId, env, messageId);
       break;
 
     case "help":
+      await db.clearState(env.DB, userId);
       await editOrSend(env.TELEGRAM_BOT_TOKEN, chatId, messageId, helpText(), {
         reply_markup: mainMenuKeyboard(),
       });
       break;
 
     case "web":
+      await db.clearState(env.DB, userId);
       await handleWebLogin(chatId, userId, cb.from?.username ?? null, env);
       break;
 
     case "tz":
+      await db.clearState(env.DB, userId);
       await showTz(chatId, userId, env, messageId);
       break;
 
     case "tzset": {
       const tz = a;
       if (!isValidTimezone(tz)) break;
+      await db.clearState(env.DB, userId);
       await db.setTimezone(env.DB, userId, tz);
       toast = `🌍 ${tz}`;
       await editOrSend(
@@ -411,8 +489,16 @@ async function handleCallback(cb: any, env: Env): Promise<void> {
       );
       break;
   }
-
-  await tg.answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cb.id, toast);
+  } catch (e) {
+    console.error("handleCallback error:", e);
+    toast = toast ?? "Something went wrong. Please try again.";
+  }
+  try {
+    await tg.answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, cb.id, toast);
+  } catch (e) {
+    // Query already expired/answered — nothing useful left to do.
+    console.error("answerCallbackQuery failed:", e);
+  }
 }
 
 // ── web linking ──────────────────────────────────────────────────────────────
@@ -454,25 +540,12 @@ async function handleLink(
   }
 
   if (!lc.web_user_id) {
-    await db.deleteLinkCode(env.DB, codeHash);
+    // A bot-issued login code pasted here by mistake stays valid for its
+    // real purpose — don't burn it.
     await tg.sendMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       "That code wasn't issued for linking. Get a fresh one on the web app.",
-      {}
-    );
-    return;
-  }
-
-  // Consume the code *before* acting on it. A code may link exactly one
-  // Telegram account: without this, two people redeeming it at the same
-  // moment would both be told they had connected, and the last write would
-  // silently win.
-  if (!(await db.deleteLinkCode(env.DB, codeHash))) {
-    await tg.sendMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      chatId,
-      "That code has already been used. Generate a fresh one on the web app.",
       {}
     );
     return;
@@ -506,6 +579,22 @@ async function handleLink(
     return;
   }
 
+  // Consume the code now that every check has passed — but still as the
+  // atomic gate. A code may link exactly one Telegram account: without
+  // this, two people redeeming it at the same moment would both be told
+  // they had connected, and the last write would silently win. Consuming
+  // only after validation also means a mistaken repeat attempt doesn't
+  // burn a code that was never going to be used successfully anyway.
+  if (!(await db.deleteLinkCode(env.DB, codeHash))) {
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "That code has already been used. Generate a fresh one on the web app.",
+      {}
+    );
+    return;
+  }
+
   // The Telegram user becomes the canonical account: create/refresh its row,
   // adopt the web user's timezone (only when the Telegram side never chose
   // one explicitly, so linking can't undo a deliberate choice), then move the
@@ -522,6 +611,15 @@ async function handleLink(
     telegramUsername,
     adoptTimezone
   );
+  if (moved < 0) {
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "That web account is already connected to a Telegram account.",
+      {}
+    );
+    return;
+  }
 
   await tg.sendMessage(
     env.TELEGRAM_BOT_TOKEN,
@@ -556,11 +654,22 @@ async function handleWebLogin(
     return;
   }
 
+  // Claim the cooldown slot atomically so two parallel presses can't both
+  // mint codes (the read-check above alone would let both through).
+  if (!(await db.claimWebCodeAt(env.DB, userId, now, WEB_CODE_COOLDOWN_SECONDS))) {
+    await tg.sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⏳ Please wait a moment before asking for another code.`,
+      {}
+    );
+    return;
+  }
+
   const code = generateCode();
   const codeHash = await db.sha256Hex(code);
   await db.deleteExpiredLinkCodes(env.DB, now);
   await db.createLinkCode(env.DB, codeHash, null, userId, telegramUsername, now, now + 10 * 60);
-  await db.setWebCodeAt(env.DB, userId, now);
   await tg.sendMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
@@ -613,12 +722,34 @@ async function finishAdd(
   minute: number,
   env: Env
 ): Promise<void> {
+  // Validate before touching the DB: a stale/corrupt flow must never bind
+  // undefined/NaN into the INSERT. Clear the state *before* creating so a
+  // duplicate press racing this one finds no flow left to finish (and so a
+  // failed create doesn't wedge the user in a half-finished flow).
+  const days = Number(data.days);
+  const title = typeof data.title === "string" ? data.title : "";
+  if (
+    !title ||
+    !Number.isInteger(days) ||
+    days < 1 ||
+    days > 3650 ||
+    !Number.isInteger(hour) ||
+    hour < 0 ||
+    hour > 23 ||
+    !Number.isInteger(minute) ||
+    minute < 0 ||
+    minute > 59
+  ) {
+    await db.clearState(env.DB, userId);
+    await tg.sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, "That flow has expired. Send /add to start again.", {});
+    return;
+  }
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const now = Math.floor(Date.now() / 1000);
   const offset = Math.max(0, Number(data.offset ?? 0) || 0);
-  const nextDue = nextFromStart(user.timezone, hour, minute, now, data.days, offset);
-  const r = await db.createReminder(env.DB, userId, data.title, data.days, hour, minute, nextDue, now);
+  const nextDue = nextFromStart(user.timezone, hour, minute, now, days, offset);
   await db.clearState(env.DB, userId);
+  const r = await db.createReminder(env.DB, userId, title, days, hour, minute, nextDue, now);
   const startNote = offset > 0 ? ` (from ${startLabel(offset)})` : "";
   await tg.sendMessage(
     env.TELEGRAM_BOT_TOKEN,
@@ -657,7 +788,9 @@ async function showList(
   } else {
     const lines = items.map((r, i) => {
       const when = r.next_due <= now ? "🔴 due now" : `next ${formatNextDue(user.timezone, r.next_due, now)}`;
-      return `${p * PAGE_SIZE + i + 1}. ${r.active ? "" : "⏸ "}${tg.escapeHtml(r.title)} — ${intervalLabel(r.interval_days)} · ${when}`;
+      // Truncate before escaping so metacharacter-heavy titles can't push
+      // the message past Telegram's 4096-char limit.
+      return `${p * PAGE_SIZE + i + 1}. ${r.active ? "" : "⏸ "}${tg.escapeHtml(truncate(r.title, 80))} — ${intervalLabel(r.interval_days)} · ${when}`;
     });
     text = `📋 <b>Your reminders</b> (${total})\n\n${lines.join("\n")}`;
   }
@@ -702,7 +835,10 @@ async function showEditInterval(
   messageId?: number
 ): Promise<void> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) {
+    await editOrSend(env.TELEGRAM_BOT_TOKEN, chatId, messageId, "Reminder not found. 🤷", {});
+    return;
+  }
   await editOrSend(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
@@ -721,12 +857,18 @@ async function applyEditInterval(
   messageId?: number
 ): Promise<void> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) {
+    // Drop the edit flow instead of leaving the user trapped in it.
+    await db.clearState(env.DB, userId);
+    return;
+  }
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const now = Math.floor(Date.now() / 1000);
   // Keep the cycle anchored on the reminder's own due date so changing the
-  // interval doesn't shift it onto a different day.
-  const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, r.next_due, days, now);
+  // interval doesn't shift it onto a different day. When a notification is
+  // outstanding (pending_cycle_due), anchor on the notified cycle.
+  const anchorDue = r.pending_cycle_due ?? r.next_due;
+  const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, anchorDue, days, now);
   await db.updateInterval(env.DB, id, days, nextDue);
   await db.clearState(env.DB, userId);
   const text =
@@ -743,7 +885,7 @@ async function markDone(
   messageId?: number
 ): Promise<string | undefined> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) return "Reminder not found.";
   const user = await db.getOrCreateUser(env.DB, userId, chatId);
   const now = Math.floor(Date.now() / 1000);
   const updated = await db.markDone(env.DB, id, now, user.timezone);
@@ -776,10 +918,13 @@ async function snooze(
   messageId?: number
 ): Promise<string | undefined> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) return "Reminder not found.";
   const now = Math.floor(Date.now() / 1000);
-  await db.snooze(env.DB, id, now + seconds);
-  const label = seconds >= 86400 ? "1 day" : "1 hour";
+  // Only the two advertised amounts exist; anything else (crafted
+  // callback data) collapses to +1d like the web API does.
+  const safeSeconds = seconds === 3600 ? 3600 : 86400;
+  await db.snooze(env.DB, id, db.snoozedDue(r, now, safeSeconds));
+  const label = safeSeconds === 3600 ? "1 hour" : "1 day";
   await editOrSend(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
@@ -799,7 +944,7 @@ async function togglePause(
   messageId?: number
 ): Promise<string | undefined> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) return "Reminder not found.";
   const active = await db.toggleActive(env.DB, id);
   await showItem(chatId, userId, id, page, env, messageId);
   return active ? "▶️ Resumed" : "⏸ Paused";
@@ -814,7 +959,10 @@ async function confirmDelete(
   messageId?: number
 ): Promise<void> {
   const r = await db.getReminder(env.DB, id);
-  if (!r || r.user_id !== userId) return;
+  if (!r || r.user_id !== userId) {
+    await editOrSend(env.TELEGRAM_BOT_TOKEN, chatId, messageId, "Reminder not found. 🤷", {});
+    return;
+  }
   await editOrSend(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
@@ -829,10 +977,12 @@ async function showStats(chatId: number, userId: number, env: Env, messageId?: n
   const s = await db.stats(env.DB, userId, Math.floor(Date.now() / 1000));
   const now = Math.floor(Date.now() / 1000);
   const top = s.topStreaks.length
-    ? s.topStreaks.map(r => `• ${tg.escapeHtml(r.title)} — 🔥 ${r.streak}`).join("\n")
+    ? s.topStreaks.map(r => `• ${tg.escapeHtml(truncate(r.title, 80))} — 🔥 ${r.streak}`).join("\n")
     : "• Nothing yet — complete your first reminder!";
   const up = s.upcoming.length
-    ? s.upcoming.map(r => `• ${tg.escapeHtml(r.title)} — ${formatNextDue(user.timezone, r.next_due, now)}`).join("\n")
+    ? s.upcoming
+        .map(r => `• ${tg.escapeHtml(truncate(r.title, 80))} — ${formatNextDue(user.timezone, r.next_due, now)}`)
+        .join("\n")
     : "• No upcoming reminders.";
   const text =
     `📊 <b>Your stats</b>\n\n` +
@@ -851,6 +1001,16 @@ async function showTz(chatId: number, userId: number, env: Env, messageId?: numb
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+/** Conversation-state payload; a corrupt row degrades to {} instead of throwing on every message. */
+function parseStateData(raw: string | null | undefined): any {
+  try {
+    const v = JSON.parse(raw || "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+}
 
 async function editOrSend(
   token: string,
