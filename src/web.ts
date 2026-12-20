@@ -89,12 +89,12 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function hashPassword(password: string, salt: Uint8Array): Promise<string> {
+async function hashPassword(password: string, salt: Uint8Array, iterations: number = PBKDF2_ITER): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, [
     "deriveBits",
   ]);
   const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITER, hash: "SHA-256" },
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
     key,
     256
   );
@@ -114,7 +114,9 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   if (!Number.isFinite(iter) || iter < 1000 || iter > 1_000_000) return false;
   try {
     const salt = fromB64(parts[2]);
-    const hash = await hashPassword(password, salt);
+    // Honor the iteration count stored in the hash — verifying with a
+    // hard-coded count would brick every login after a future bump.
+    const hash = await hashPassword(password, salt, iter);
     return timingSafeEqual(hash, parts[3]);
   } catch {
     return false;
@@ -243,6 +245,9 @@ async function register(request: Request, env: Env, secure: boolean): Promise<Re
   if (password.length < 8) {
     return err("Password must be at least 8 characters.", 400);
   }
+  if (password.length > 1024) {
+    return err("Password is too long.", 400);
+  }
   // Registration attempts are rate limited so the endpoint can't be used to
   // enumerate usernames in bulk.
   if (!(await allowRequest(request, env, "register", 5, 3600))) {
@@ -251,7 +256,16 @@ async function register(request: Request, env: Env, secure: boolean): Promise<Re
   const existing = await db.getWebUserByUsername(env.DB, username);
   if (existing) return err("That username is already taken.", 409);
   const hash = await makePasswordHash(password);
-  await db.createWebUser(env.DB, username, hash);
+  try {
+    await db.createWebUser(env.DB, username, hash);
+  } catch (e) {
+    // Two concurrent registrations of the same name both passed the check
+    // above; the UNIQUE constraint decides, and the loser gets a 409.
+    if (e instanceof Error && /unique/i.test(e.message)) {
+      return err("That username is already taken.", 409);
+    }
+    throw e;
+  }
   const user = await db.getWebUserByUsername(env.DB, username);
   return issueSession(user!, request, env, secure, { created: true });
 }
@@ -264,6 +278,8 @@ async function login(request: Request, env: Env, secure: boolean): Promise<Respo
   if (!(await allowRequest(request, env, "login", 20, 600))) {
     return err("Too many login attempts. Please try again later.", 429);
   }
+  // Cap PBKDF2 input size so a huge password can't be used as a CPU lever.
+  if (password.length > 1024) return err("Invalid username or password.", 401);
   const user = await db.getWebUserByUsername(env.DB, username);
   if (user) {
     // An expired lock must not carry its failure count into the next round,
@@ -331,8 +347,11 @@ async function logout(request: Request, env: Env, secure: boolean): Promise<Resp
   return resp;
 }
 
-async function startLink(user: AuthUser, env: Env): Promise<Response> {
+async function startLink(user: AuthUser, env: Env, request: Request): Promise<Response> {
   if (user.linked) return err("This account is already linked to Telegram.", 400);
+  if (!(await allowRequest(request, env, "link", 10, 600))) {
+    return err("Too many link codes requested. Please try again later.", 429);
+  }
   const now = Math.floor(Date.now() / 1000);
   await db.deleteExpiredLinkCodes(env.DB, now);
   const code = generateCode();
@@ -362,13 +381,15 @@ async function loginWithCode(request: Request, env: Env, secure: boolean): Promi
     await db.deleteLinkCode(env.DB, codeHash);
     return err("That code is invalid or expired. Send /web to the bot for a fresh one.", 400);
   }
+  if (!lc.telegram_user_id) {
+    // A web-issued link code pasted here stays valid for linking — its
+    // purpose check comes before consumption.
+    return err("That code wasn't issued for web login. Get one by sending /web to the bot.", 400);
+  }
   // Consume the code atomically: only the caller whose DELETE actually
   // removed the row may proceed, so a code can't be redeemed twice.
   if (!(await db.deleteLinkCode(env.DB, codeHash))) {
     return err("That code has already been used. Send /web to the bot for a fresh one.", 400);
-  }
-  if (!lc.telegram_user_id) {
-    return err("That code wasn't issued for web login. Get one by sending /web to the bot.", 400);
   }
 
   const tgId = lc.telegram_user_id;
@@ -378,23 +399,33 @@ async function loginWithCode(request: Request, env: Env, secure: boolean): Promi
 
   let user = await db.getWebUserByTelegram(env.DB, tgId);
   if (!user) {
-    // Auto-create a linked web account owned by this Telegram identity.
-    let username = `tg_${tgId}`;
-    let n = 1;
-    while (await db.getWebUserByUsername(env.DB, username)) {
-      n++;
-      username = `tg_${tgId}_${n}`;
+    try {
+      // Auto-create a linked web account owned by this Telegram identity.
+      let username = `tg_${tgId}`;
+      let n = 1;
+      while (await db.getWebUserByUsername(env.DB, username)) {
+        n++;
+        username = `tg_${tgId}_${n}`;
+      }
+      const randomPass = toHex(crypto.getRandomValues(new Uint8Array(16)));
+      const hash = await makePasswordHash(randomPass); // never used; code login is the entry
+      await db.createWebUser(env.DB, username, hash);
+      const created = await db.getWebUserByUsername(env.DB, username);
+      // Adopt the Telegram timezone so both sides agree from the start.
+      await db.setWebUserTimezone(env.DB, created!.id, tuser.timezone, tuser.tz_explicit === 1);
+      await db.linkWebUserToTelegram(env.DB, created!.id, tgId, lc.telegram_username ?? null);
+      // Re-read: the row fetched above predates the link, so it still reports
+      // "not linked" and the pre-link timezone.
+      user = (await db.getWebUserById(env.DB, created!.id)) ?? created;
+    } catch (e) {
+      // A concurrent redemption of a different code for the same Telegram
+      // account may have created+linked the account first (UNIQUE on
+      // username or telegram_user_id). Adopt that account instead of
+      // failing after the code was already consumed.
+      const raced = await db.getWebUserByTelegram(env.DB, tgId);
+      if (!raced) throw e;
+      user = raced;
     }
-    const randomPass = toHex(crypto.getRandomValues(new Uint8Array(16)));
-    const hash = await makePasswordHash(randomPass); // never used; code login is the entry
-    await db.createWebUser(env.DB, username, hash);
-    const created = await db.getWebUserByUsername(env.DB, username);
-    // Adopt the Telegram timezone so both sides agree from the start.
-    await db.setWebUserTimezone(env.DB, created!.id, tuser.timezone, tuser.tz_explicit === 1);
-    await db.linkWebUserToTelegram(env.DB, created!.id, tgId, lc.telegram_username ?? null);
-    // Re-read: the row fetched above predates the link, so it still reports
-    // "not linked" and the pre-link timezone.
-    user = (await db.getWebUserById(env.DB, created!.id)) ?? created;
   }
 
   return issueSession(user!, request, env, secure, { viaCode: true });
@@ -499,8 +530,12 @@ async function reminderAction(user: AuthUser, env: Env, id: number, action: stri
       const body = await readJson(request);
       const seconds = int(body.seconds ?? 3600);
       const s = seconds === 86400 ? 86400 : 3600;
-      await db.snooze(env.DB, id, now + s);
-      return json({ ok: true, nextDue: now + s });
+      // Same rule as the bot: from a fired notification snooze is from now;
+      // before firing it's relative to the upcoming due date, so "+1d"
+      // can't pull a far-future reminder to tomorrow.
+      const until = db.snoozedDue(r, now, s);
+      await db.snooze(env.DB, id, until);
+      return json({ ok: true, nextDue: until });
     }
     case "pause": {
       const active = await db.toggleActive(env.DB, id);
@@ -511,8 +546,10 @@ async function reminderAction(user: AuthUser, env: Env, id: number, action: stri
       const days = int(body.days);
       if (days === null || days < 1 || days > 3650) return err("Interval must be between 1 and 3650 days.", 400);
       // Keep the cycle anchored on the reminder's own due date, exactly like
-      // the bot's interval editor does.
-      const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, r.next_due, days, now);
+      // the bot's interval editor does (on the notified cycle when the cron
+      // has already advanced next_due past it).
+      const anchorDue = r.pending_cycle_due ?? r.next_due;
+      const nextDue = nextCycleOccurrence(user.timezone, r.hour, r.minute, anchorDue, days, now);
       await db.updateInterval(env.DB, id, days, nextDue);
       return json({ ok: true, intervalDays: days, nextDue });
     }
@@ -553,6 +590,17 @@ const API_ROUTES = new Set([
 ]);
 
 export async function handleApi(request: Request, env: Env): Promise<Response> {
+  try {
+    return await handleApiInner(request, env);
+  } catch (e) {
+    // A DB/constraint error must surface as a JSON 500, not a bare worker
+    // exception page.
+    console.error("api: unhandled error:", e);
+    return err("Internal error.", 500);
+  }
+}
+
+async function handleApiInner(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
   if (parts.length < 2 || parts[0] !== "api") return err("Not found.", 404);
@@ -609,7 +657,7 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     }
     if (route === "link") {
       if (method !== "POST") return methodNotAllowed(["POST"]);
-      return startLink(user, env);
+      return startLink(user, env, request);
     }
     if (route === "stats") {
       if (method !== "GET") return methodNotAllowed(["GET"]);
