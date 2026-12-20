@@ -6,18 +6,36 @@ export function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
 export async function tgCall(token: string, method: string, params: Record<string, unknown>): Promise<any> {
-  const res = await fetch(`${API}/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-  const data: any = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok !== true) {
+  // One bounded retry on Telegram flood limits (429 + retry_after ≤ 10s);
+  // longer waits are the caller's problem (the cron reverts its claim and
+  // the next tick retries).
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(`${API}/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok && data.ok === true) return data.result;
     const description = data?.description ?? `HTTP ${res.status}`;
-    throw new Error(`Telegram ${method} failed: ${description}`);
+    const retryAfter: unknown = data?.parameters?.retry_after;
+    if (
+      attempt === 0 &&
+      (res.status === 429 || data?.error_code === 429) &&
+      typeof retryAfter === "number" &&
+      retryAfter > 0 &&
+      retryAfter <= 10
+    ) {
+      await sleep(retryAfter * 1000);
+      continue;
+    }
+    const suffix = typeof retryAfter === "number" ? ` (retry after ${retryAfter}s)` : "";
+    throw new Error(`Telegram ${method} failed: ${description}${suffix}`);
   }
-  return data.result;
+  throw new Error(`Telegram ${method} failed: exhausted retries`);
 }
 
 export async function sendMessage(
