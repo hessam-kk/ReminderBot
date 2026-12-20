@@ -5,6 +5,14 @@ import { handleUpdate } from "./bot";
 import { runCron } from "./cron";
 import { handleApi } from "./web";
 
+/** Constant-time string comparison (lengths are not secret here). */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -22,10 +30,15 @@ export default {
         return new Response("Webhook secret not configured", { status: 503 });
       }
       const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-      if (secret !== expected) {
+      if (!secret || !timingSafeEqual(secret, expected)) {
         return new Response("Unauthorized", { status: 401 });
       }
-      const update = (await request.json()) as Update;
+      let update: Update;
+      try {
+        update = (await request.json()) as Update;
+      } catch {
+        return new Response("Bad request", { status: 400 });
+      }
       ctx.waitUntil(handleUpdate(update, env));
       return new Response("ok");
     }
