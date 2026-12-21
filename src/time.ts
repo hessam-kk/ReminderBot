@@ -85,6 +85,20 @@ export function nextOccurrence(tz: string, hour: number, minute: number, afterEp
         const lt2 = localTimeAt(tz, fixed);
         if (lt2.hour === hour && lt2.minute === minute) return fixed;
       }
+      // The requested wall time doesn't exist on this date (spring-forward
+      // gap) and correction oscillated: fire at the first valid instant
+      // after it on the same local day instead of skipping the whole day
+      // (which would also shift the cycle's phase by a day).
+      const dayLt = localTimeAt(tz, day);
+      if (
+        lt.year === dayLt.year &&
+        lt.month === dayLt.month &&
+        lt.day === dayLt.day &&
+        lt.hour * 60 + lt.minute > hour * 60 + minute &&
+        candidate > afterEpoch
+      ) {
+        return candidate;
+      }
     }
     day += 86400;
   }
@@ -127,7 +141,18 @@ export function occurrenceAfterDays(
 
   const check = localTimeAt(tz, epoch);
   if (check.hour === hour && check.minute === minute) return epoch;
-  return nextOccurrence(tz, hour, minute, epoch - 1); // nonexistent local time (DST gap)
+  // Nonexistent local time (DST gap): the iteration lands on the first valid
+  // instant after the gap on the same local day. Fire there so this cycle
+  // still happens on its scheduled date and the phase is preserved.
+  if (
+    check.year === y &&
+    check.month === mo + 1 &&
+    check.day === d &&
+    check.hour * 60 + check.minute > hour * 60 + minute
+  ) {
+    return epoch;
+  }
+  return nextOccurrence(tz, hour, minute, epoch - 1);
 }
 
 /**
