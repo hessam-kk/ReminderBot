@@ -29,7 +29,12 @@ export function intervalLabel(days: number): string {
 }
 
 export function truncate(s: string, n: number): string {
-  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+  if (s.length <= n) return s;
+  let out = s.slice(0, n - 1);
+  // Don't split a surrogate pair at the cut point.
+  const last = out.charCodeAt(out.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) out = out.slice(0, -1);
+  return out + "…";
 }
 
 function intervalRows(prefix: string, back?: InlineKeyboardButton): InlineKeyboardButton[][] {
