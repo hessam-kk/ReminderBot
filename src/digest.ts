@@ -21,7 +21,7 @@ const MAX_ITEMS = 20; // stay well under Telegram's message/button limits
 const CONCURRENCY = 5;
 
 export async function sendDailyDigests(env: Env, now: number): Promise<void> {
-  const users = await getDigestUsers(env.DB);
+  const users = await getDigestUsers(env.DB, now);
 
   await pool(users, CONCURRENCY, async user => {
     try {
@@ -61,7 +61,10 @@ function timeLabel(tz: string, now: number, r: DigestReminder): string {
 
 function digestText(tz: string, now: number, reminders: DigestReminder[]): string {
   const shown = reminders.slice(0, MAX_ITEMS);
-  const lines = shown.map(r => `• ${timeLabel(tz, now, r)} — ${escapeHtml(r.title)}`);
+  // Truncate before escaping: 20 full 200-char titles of HTML metacharacters
+  // would expand past Telegram's 4096-char message limit and the send would
+  // fail (after the digest was already claimed). Buttons carry the full label.
+  const lines = shown.map(r => `• ${timeLabel(tz, now, r)} — ${escapeHtml(truncate(r.title, 32))}`);
   const more = reminders.length > shown.length ? `\n…and ${reminders.length - shown.length} more` : "";
   return (
     `☀️ <b>Today's reminders</b>\n` +
