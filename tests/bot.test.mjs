@@ -259,14 +259,19 @@ console.log("\n--- BUTTONS: done, snooze, pause, edit interval and delete ---\n"
   await sleep(1200); // a no-op press leaves no DB trace; give it time to land
   check("a second ✅ Done does not double-count", lastReminder()?.streak, 1);
 
+  // This reminder hasn't fired (no cron notification outstanding), so a
+  // snooze defers its upcoming occurrence by an hour — it must not drag a
+  // reminder due days away to tomorrow. (Snoozing the *fired* notification
+  // is relative to now; that path carries pending_cycle_due.)
+  const preSnoozeDue = lastReminder()?.next_due;
   await press("b6", `snooze|${id}|3600`);
   const snoozed = await until(
     lastReminder,
-    (r) => r?.next_due > now + 3500 && r?.next_due < now + 3700
+    (r) => r?.next_due > preSnoozeDue + 3500 && r?.next_due < preSnoozeDue + 3700
   );
   check(
-    "⏰ +1h rescheduled to about an hour out",
-    snoozed?.next_due > now + 3500 && snoozed?.next_due < now + 3700,
+    "⏰ +1h defers the upcoming occurrence by an hour",
+    snoozed?.next_due > preSnoozeDue + 3500 && snoozed?.next_due < preSnoozeDue + 3700,
     true
   );
 
@@ -298,6 +303,11 @@ console.log("\n--- DEDUP: the same update_id only acts once ---\n");
   await webhook({ message: { message_id: 13, chat: { id: CHAT }, from: { id: CHAT }, text: "Tea break" } });
   check("the flow is on the interval step", (await until(stateName, (s) => s === "interval")), "interval");
 
+  // Walk to the start step with the proper button first: the st| buttons
+  // only act while the flow is actually on that step.
+  await press("d0", "add_iv|7");
+  await until(stateName, (s) => s === "start");
+
   const redelivered = 424242;
   await webhook({
     update_id: redelivered,
@@ -327,17 +337,34 @@ console.log("\n--- FAIL-OPEN: a missing update_log table must not swallow update
     await webhook({ message: { message_id: 15, chat: { id: CHAT }, from: { id: CHAT }, text: "Tea break" } });
     check("the title step still worked without the dedup table", (await until(stateName, (s) => s === "interval")), "interval");
 
+    // Proper button sequence: interval (add_iv) then start (st) — each
+    // step's buttons only act while the flow is on that step.
+    await press("f1a", "add_iv|7");
+    await until(stateName, (s) => s === "start");
     await press("f1", "st|7");
     check("the button still worked without the dedup table", (await until(stateData, (d) => d.offset === 7)).offset, 7);
   } finally {
     sql("recreate-update-log.sql");
   }
 
+  // Restart the flow so the start-step buttons are live again.
+  await webhook({ message: { message_id: 16, chat: { id: CHAT }, from: { id: CHAT }, text: "/add" } });
+  await until(stateName, (s) => s === "title");
+  await webhook({ message: { message_id: 17, chat: { id: CHAT }, from: { id: CHAT }, text: "Tea break" } });
+  await until(stateName, (s) => s === "interval");
+  await press("f2a", "add_iv|7");
+  await until(stateName, (s) => s === "start");
   await press("f2", "st|9", 42);
   check("the offset advanced after the table was restored", (await until(stateData, (d) => d.offset === 9)).offset, 9);
 
   // Same update_id delivered twice with *different* payloads: only the first
   // may act, so a second press sneaking through means dedup is still broken.
+  await webhook({ message: { message_id: 18, chat: { id: CHAT }, from: { id: CHAT }, text: "/add" } });
+  await until(stateName, (s) => s === "title");
+  await webhook({ message: { message_id: 19, chat: { id: CHAT }, from: { id: CHAT }, text: "Tea break" } });
+  await until(stateName, (s) => s === "interval");
+  await press("f3a", "add_iv|7");
+  await until(stateName, (s) => s === "start");
   const redelivered = 424243;
   await webhook({
     update_id: redelivered,
