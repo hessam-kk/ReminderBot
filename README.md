@@ -129,6 +129,12 @@ npx wrangler secret put TELEGRAM_WEBHOOK_SECRET   # any long random string
 npm run deploy
 ```
 
+`npm run deploy` applies remote D1 migrations **before** deploying the
+worker. Deploying the worker alone (`wrangler deploy`) without applying
+migrations leaves code and schema skewed — e.g. every Done tap failing
+with `no such column: pending_cycle_due`. See
+[docs/done-button-missing-migration.md](docs/done-button-missing-migration.md).
+
 The cron trigger (`*/5 * * * *`) is configured in `wrangler.toml` and deploys
 with the worker — no extra steps.
 
