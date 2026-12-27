@@ -6,7 +6,7 @@
   "description": "Telegram recurring-reminder bot on Cloudflare Workers + D1",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "wrangler d1 migrations apply reminder-bot-db --remote && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node tests/run.mjs",
     "db:local": "wrangler d1 migrations apply reminder-bot-db --local",
