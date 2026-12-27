@@ -47,6 +47,20 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 // Telegram id space and this offset is no longer used for that account.
 export const WEB_ID_BASE = 1_000_000_000_000_000;
 
+/**
+ * Schema-drift guard for the `pending_cycle_due` column (migration 0009).
+ *
+ * Deploying new code before applying remote migrations is this project's
+ * recurring failure mode: every Done tap failed with "no such column"
+ * (see docs/done-button-missing-migration.md). Statements touching the
+ * column catch this specific error and retry the pre-0009 form, so the
+ * bot keeps working — minus pending-cycle anchoring — until
+ * `db:remote` catches up. Same fail-open philosophy as claimUpdate.
+ */
+function isMissingPendingColumn(e: unknown): boolean {
+  return e instanceof Error && /no such column/i.test(e.message) && /pending_cycle_due/i.test(e.message);
+}
+
 export async function sha256Hex(s: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
@@ -639,15 +653,31 @@ export async function markDone(db: D1Database, id: number, now: number, tz: stri
   // pending_cycle_due — anchor on that, or Done would skip an occurrence.
   const anchorDue = r.pending_cycle_due ?? r.next_due;
   const nextDue = nextCycleOccurrence(tz, r.hour, r.minute, anchorDue, r.interval_days, now);
-  const res = await db
-    .prepare(
-      `UPDATE reminders
-       SET streak = streak + 1, best_streak = MAX(best_streak, streak + 1),
-           last_done_at = ?, next_due = ?, pending_cycle_due = NULL
-       WHERE id = ? AND (last_done_at IS NULL OR last_done_at <= ?)`
-    )
-    .bind(now, nextDue, id, now - DONE_DEDUPE_SECONDS)
-    .run();
+  let res;
+  try {
+    res = await db
+      .prepare(
+        `UPDATE reminders
+         SET streak = streak + 1, best_streak = MAX(best_streak, streak + 1),
+             last_done_at = ?, next_due = ?, pending_cycle_due = NULL
+         WHERE id = ? AND (last_done_at IS NULL OR last_done_at <= ?)`
+      )
+      .bind(now, nextDue, id, now - DONE_DEDUPE_SECONDS)
+      .run();
+  } catch (e) {
+    // Pre-0009 schema (code deployed before migrations): same update
+    // without the pending_cycle_due assignment. Done must not fail here.
+    if (!isMissingPendingColumn(e)) throw e;
+    res = await db
+      .prepare(
+        `UPDATE reminders
+         SET streak = streak + 1, best_streak = MAX(best_streak, streak + 1),
+             last_done_at = ?, next_due = ?
+         WHERE id = ? AND (last_done_at IS NULL OR last_done_at <= ?)`
+      )
+      .bind(now, nextDue, id, now - DONE_DEDUPE_SECONDS)
+      .run();
+  }
   if ((res.meta.changes ?? 0) === 0) {
     const fresh = await getReminder(db, id);
     if (fresh) return { ...fresh, duplicate: true };
@@ -696,13 +726,24 @@ export async function claimDueReminder(
   newNextDue: number,
   pendingDue: number
 ): Promise<boolean> {
-  const res = await db
-    .prepare(
-      "UPDATE reminders SET next_due = ?, pending_cycle_due = ? WHERE id = ? AND next_due = ? AND active = 1"
-    )
-    .bind(newNextDue, pendingDue, id, expectedNextDue)
-    .run();
-  return (res.meta.changes ?? 0) > 0;
+  try {
+    const res = await db
+      .prepare(
+        "UPDATE reminders SET next_due = ?, pending_cycle_due = ? WHERE id = ? AND next_due = ? AND active = 1"
+      )
+      .bind(newNextDue, pendingDue, id, expectedNextDue)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  } catch (e) {
+    if (!isMissingPendingColumn(e)) throw e;
+    // Pre-0009 schema: claim by advancing next_due only (Done falls back
+    // to anchoring on next_due until the migration lands).
+    const res = await db
+      .prepare("UPDATE reminders SET next_due = ? WHERE id = ? AND next_due = ? AND active = 1")
+      .bind(newNextDue, id, expectedNextDue)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
 }
 
 /** Undo a claim whose send failed transiently — only if nothing else changed the row since. */
@@ -713,12 +754,20 @@ export async function releaseDueClaim(
   pendingDue: number,
   originalNextDue: number
 ): Promise<void> {
-  await db
-    .prepare(
-      "UPDATE reminders SET next_due = ?, pending_cycle_due = NULL WHERE id = ? AND next_due = ? AND pending_cycle_due = ?"
-    )
-    .bind(originalNextDue, id, claimedNextDue, pendingDue)
-    .run();
+  try {
+    await db
+      .prepare(
+        "UPDATE reminders SET next_due = ?, pending_cycle_due = NULL WHERE id = ? AND next_due = ? AND pending_cycle_due = ?"
+      )
+      .bind(originalNextDue, id, claimedNextDue, pendingDue)
+      .run();
+  } catch (e) {
+    if (!isMissingPendingColumn(e)) throw e;
+    await db
+      .prepare("UPDATE reminders SET next_due = ? WHERE id = ? AND next_due = ?")
+      .bind(originalNextDue, id, claimedNextDue)
+      .run();
+  }
 }
 
 export async function toggleActive(db: D1Database, id: number): Promise<number> {
@@ -732,14 +781,27 @@ export async function toggleActive(db: D1Database, id: number): Promise<number> 
 }
 
 export async function updateInterval(db: D1Database, id: number, days: number, nextDue: number): Promise<void> {
-  await db
-    .prepare("UPDATE reminders SET interval_days = ?, next_due = ?, pending_cycle_due = NULL WHERE id = ?")
-    .bind(days, nextDue, id)
-    .run();
+  try {
+    await db
+      .prepare("UPDATE reminders SET interval_days = ?, next_due = ?, pending_cycle_due = NULL WHERE id = ?")
+      .bind(days, nextDue, id)
+      .run();
+  } catch (e) {
+    if (!isMissingPendingColumn(e)) throw e;
+    await db
+      .prepare("UPDATE reminders SET interval_days = ?, next_due = ? WHERE id = ?")
+      .bind(days, nextDue, id)
+      .run();
+  }
 }
 
 export async function deactivate(db: D1Database, id: number): Promise<void> {
-  await db.prepare("UPDATE reminders SET active = 0, pending_cycle_due = NULL WHERE id = ?").bind(id).run();
+  try {
+    await db.prepare("UPDATE reminders SET active = 0, pending_cycle_due = NULL WHERE id = ?").bind(id).run();
+  } catch (e) {
+    if (!isMissingPendingColumn(e)) throw e;
+    await db.prepare("UPDATE reminders SET active = 0 WHERE id = ?").bind(id).run();
+  }
 }
 
 export interface DueReminderRow extends ReminderRow {
