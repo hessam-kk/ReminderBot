@@ -95,6 +95,7 @@ function sqlRow(file) {
 /** Convenience wrappers for the fixtures that read the flow's live state. */
 const flowState = () => sqlRow("state-name.sql");
 const lastReminder = () => sqlRow("last-reminder.sql");
+const doneReminder = () => sqlRow("done-reminder.sql");
 const stateName = () => flowState()?.state ?? null;
 const stateData = () => {
   try {
@@ -321,6 +322,37 @@ console.log("\n--- DEDUP: the same update_id only acts once ---\n");
   });
   await sleep(1200); // a rejected delivery leaves no DB trace; give it time to land
   check("a redelivered update_id was ignored (offset unchanged)", stateData().offset, 3);
+}
+
+console.log("\n--- SCHEMA DRIFT: Done still works before migration 0009 is applied ---\n");
+{
+  // Regression: deploying new code without `db:remote` left the production
+  // reminders table without pending_cycle_due, so every Done tap failed
+  // with "no such column" and the button answered "Something went wrong".
+  // Done must degrade to the pre-0009 update instead of failing.
+  sql("cleanup.sql");
+  sql("drop-pending-column.sql");
+  try {
+    sql("seed-done-reminder.sql");
+    await press("drift1", "done|777777");
+    const drifted = await until(doneReminder, (r) => r?.streak === 1);
+    check("Done counted without the pending_cycle_due column", drifted?.streak, 1);
+    check("Done still advanced the cycle without the column", drifted?.next_due > 1700000000, true);
+    check("a repeat Done is still a duplicate without the column", (await press("drift2", "done|777777")).status, 200);
+    await sleep(1200);
+    check("the repeat Done did not double-count without the column", doneReminder()?.streak, 1);
+  } finally {
+    sql("add-pending-column.sql");
+  }
+
+  // After the column is restored the full pending-cycle path works again.
+  sql("seed-done-reminder.sql");
+  await press("drift3", "done|777777");
+  const restored = await until(doneReminder, (r) => r?.streak === 1);
+  check("Done counted after the column was restored", restored?.streak, 1);
+  // (wrangler's JSON renders SQL NULL as the string "null".)
+  check("pending_cycle_due is null after a normal Done", String(restored?.pending_cycle_due), "null");
+  sql("cleanup.sql");
 }
 
 console.log("\n--- FAIL-OPEN: a missing update_log table must not swallow updates ---\n");
